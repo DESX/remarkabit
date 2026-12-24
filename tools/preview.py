@@ -31,7 +31,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 
-from PySide6.QtCore import QEvent, QPointF, QResource, Qt, QTimer, QUrl, qInstallMessageHandler, QtMsgType  # noqa: E402
+from PySide6.QtCore import QEvent, QMetaObject, QPointF, Q_ARG, QResource, Qt, QTimer, QUrl, qInstallMessageHandler, QtMsgType  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QMouseEvent  # noqa: E402
 from PySide6.QtQuick import QQuickItem, QQuickView  # noqa: E402
 
@@ -101,6 +101,11 @@ def main():
     ap.add_argument("--row", type=int, default=-1)
     ap.add_argument("--data", default="")
     ap.add_argument("--before", action="append", default=[], help="tap the item with this objectName first")
+    ap.add_argument("--call", action="append", default=[], metavar="FUNC=JSON",
+                    help="call a root function with one JSON argument, e.g. the diagram's applyDoc")
+    ap.add_argument("--stroke", action="append", default=[], metavar="X,Y X,Y ...",
+                    help="a pen stroke through these window points (after --set, --call, --before)")
+    ap.add_argument("--wait", type=int, default=0, help="ms to run the event loop before the screenshot")
     ap.add_argument("--set", action="append", default=[], metavar="PROP=TEXT",
                     help="set a root property first, e.g. pen chat's replyText; TEXT @file reads a file, json:... is JSON")
     args = ap.parse_args()
@@ -229,8 +234,16 @@ def main():
             v = json.loads(v[5:])
         root.setProperty(k, v)
         pump(app, 100)
+    for fc in args.call:
+        f, v = fc.split("=", 1)
+        QMetaObject.invokeMethod(root, f, Q_ARG("QVariant", json.loads(v)))
+        pump(app, 100)
     for name in args.before:
         tap_item(name)
+    for st in args.stroke:
+        stroke([tuple(float(c) for c in p.split(",")) for p in st.split()])
+    if args.wait:
+        pump(app, args.wait)
 
     for n in args.fail_at:
         trace(n, True)

@@ -10,6 +10,13 @@ package main
 //	app.chat.image {id}                                      -> {png (base64), w, h}
 //	app.chat.answer {target, n, question}                    -> {}
 //
+// The shared diagram's calls (shared.go, docs/diagram-format.md):
+//
+//	app.diagram.get  {rev, wait}               -> {rev, doc, error}
+//	app.diagram.edit {ops}                     -> {rev, doc}
+//	app.diagram.new  {}                        -> {rev, doc}
+//	app.diagram.ask  {target, strokes | text}  -> {text, shown, since}
+//
 // State "asking": the tab shows a numbered menu (a permission prompt); reply
 // carries it as question {text, options: [{n, label}]}, and app.chat.answer
 // picks option n, only if the tab still asks exactly that question.
@@ -59,6 +66,9 @@ func (b *bridge) handleApp(c *wire.Conn, m wire.Msg) {
 }
 
 func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
+	if strings.HasPrefix(kind, "app.diagram.") {
+		return b.diagramCall(kind, raw)
+	}
 	switch kind {
 	case "app.chat.tabs":
 		all, err := tabs.List()

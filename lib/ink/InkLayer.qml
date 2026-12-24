@@ -154,8 +154,10 @@ Item {
         return all.map(st => { const a = []; for (const p of st) a.push(Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10); return a; });
     }
 
-    function clear() {
-        cleanRefresh();
+    // quiet: the strokes are being replaced by identical ink drawn elsewhere
+    // (e.g. a diagram item), so skip the clean refresh: nothing visibly changes.
+    function clear(quiet) {
+        if (!quiet) cleanRefresh();
         for (const s of _segs) s.destroy();
         for (const st of _done) for (const s of st) s.destroy();
         _segs = []; _pts = []; _done = []; _donePts = [];

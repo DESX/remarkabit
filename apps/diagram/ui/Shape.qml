@@ -1,0 +1,89 @@
+// One diagram item, drawn from round-capped segments (like InkLayer), a
+// Rectangle or a Text. It sits at its bounding box, so moving it (dx, dy)
+// only repaints the item itself.
+import QtQuick
+import "Geo.js" as Geo
+
+Item {
+    id: shape
+    property string json: "{}"
+    property real dx: 0
+    property real dy: 0
+    property bool selected: false
+
+    readonly property var it: { try { return JSON.parse(json); } catch (e) { return {}; } }
+    readonly property var bb: Geo.bbox(it)
+    readonly property real lw: Geo.width(it)
+    x: bb.x + dx
+    y: bb.y + dy
+    width: bb.w
+    height: bb.h
+
+    // strokes, lines, ellipses
+    Repeater {
+        model: Geo.segments(shape.it)
+        Rectangle {
+            required property var modelData
+            readonly property real len: Math.sqrt((modelData[2] - modelData[0]) * (modelData[2] - modelData[0]) +
+                                                  (modelData[3] - modelData[1]) * (modelData[3] - modelData[1]))
+            antialiasing: true
+            color: "black"
+            radius: shape.lw / 2
+            width: len + shape.lw
+            height: shape.lw
+            x: (modelData[0] + modelData[2]) / 2 - len / 2 - shape.lw / 2 - shape.bb.x
+            y: (modelData[1] + modelData[3]) / 2 - shape.lw / 2 - shape.bb.y
+            rotation: Math.atan2(modelData[3] - modelData[1], modelData[2] - modelData[0]) * 180 / Math.PI
+        }
+    }
+
+    // rect
+    Rectangle {
+        visible: shape.it.kind === "rect"
+        x: Geo.num(shape.it.x, 0) - shape.bb.x - shape.lw / 2
+        y: Geo.num(shape.it.y, 0) - shape.bb.y - shape.lw / 2
+        width: Geo.num(shape.it.w, 0) + shape.lw
+        height: Geo.num(shape.it.h, 0) + shape.lw
+        radius: Geo.num(shape.it.r, 0)
+        color: "transparent"
+        border.width: shape.lw
+        border.color: "black"
+        antialiasing: true
+    }
+
+    // the label of a rect or ellipse
+    Text {
+        visible: Geo.boxed(shape.it) && !!shape.it.label
+        x: Geo.num(shape.it.x, 0) - shape.bb.x + 12
+        y: Geo.num(shape.it.y, 0) - shape.bb.y + 8
+        width: Math.max(0, Geo.num(shape.it.w, 0) - 24)
+        height: Math.max(0, Geo.num(shape.it.h, 0) - 16)
+        text: shape.it.label || ""
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        wrapMode: Text.WordWrap
+        fontSizeMode: Text.Fit
+        minimumPixelSize: 18
+        font.pixelSize: Geo.num(shape.it.size, 40)
+    }
+
+    // text
+    Text {
+        visible: shape.it.kind === "text"
+        x: 0; y: 0
+        text: shape.it.text || ""
+        font.pixelSize: Geo.textSize(shape.it)
+        lineHeight: 1.25
+    }
+
+    // selection (move tool)
+    Rectangle {
+        visible: shape.selected
+        anchors.fill: parent
+        anchors.margins: -8
+        color: "transparent"
+        border.width: 3
+        border.color: "#606060"
+        radius: 6
+    }
+}

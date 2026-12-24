@@ -33,8 +33,19 @@ r=$(curl -s -X POST -d '{"id":"../../etc/passwd"}' $api/chat.image)
 echo "$r" | grep -q '"ok":false' && echo "$r" | grep -q 'no picture' && pass "app API: a picture id never handed out is refused" || fail "chat.image bad id: $r"
 r=$(curl -s -X POST -d '{"target":"nosuch:99","mode":"draw","strokes":[[1,2,3,4]]}' $api/chat.send)
 echo "$r" | grep -q 'no Claude tab' && pass "app API: a drawing to an unknown tab is refused" || fail "chat.send draw bad target: $r"
+r=$(curl -s -X POST -d '{"rev":"","wait":0}' $api/diagram.get)
+echo "$r" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["data"]["doc"]["v"]==1 and r["data"]["error"]=="" and r["data"]["rev"]' \
+  && pass "app API: diagram.get returns a v1 diagram" || fail "diagram.get: $r"
+r1=$(curl -s -X POST -d '{"ops":[{"op":"add","item":{"id":"u1","by":"user","kind":"rect","x":1,"y":2,"w":30,"h":40,"note":"kept"}}]}' $api/diagram.edit)
+r2=$(curl -s -X POST -d '{"ops":[{"op":"delete","id":"u1"}]}' $api/diagram.edit)
+python3 -c '
+import json,sys; a,b=json.loads(sys.argv[1]),json.loads(sys.argv[2])
+assert a["ok"] and b["ok"], (a,b)
+it=a["data"]["doc"]["items"]; assert [i["id"] for i in it]==["u1"] and it[0]["note"]=="kept", it
+assert b["data"]["doc"]["items"]==[] and a["data"]["rev"]!=b["data"]["rev"]' "$r1" "$r2" \
+  && pass "app API: diagram.edit add then delete round-trips" || fail "diagram.edit: $r1 $r2"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' $api/deploy)
-[[ $code == 404 ]] && pass "app API: only chat calls allowed" || fail "app API allowed deploy ($code)"
+[[ $code == 404 ]] && pass "app API: only allowlisted calls allowed" || fail "app API allowed deploy ($code)"
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:$port/ws)
 [[ $code == 401 ]] && pass "no credentials -> 401" || fail "no credentials -> $code"

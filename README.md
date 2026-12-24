@@ -71,6 +71,17 @@ written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
   question and its choices; tapping one answers it (`chat.answer`), only if the tab still asks exactly
   that question.
 
+## Diagram
+`apps/diagram`: one diagram that the person and a Claude Code agent edit together, all vectors
+(format: `docs/diagram-format.md`). The bridge keeps it at `~/.cache/remarkabit/diagrams/current.json`;
+the agent edits that file, the tablet follows it with a long poll (`diagram.get`) and sends its own
+changes as operations (`diagram.edit`: add, move, delete). On the tablet: **Pen** draws (a stroke
+becomes an item once the pen rests a second, after palm rejection has had its say), **Move** drags any
+item, the agent's too, **Erase** wipes items, **New** (tap twice) archives the diagram and starts
+afresh. Write a note in the pad and tap **Ask**: it is read like pen chat's handwriting and sent to the
+chosen tab with the diagram's path, a picture of it and the format (`diagram.ask`); the reply and any
+permission question show below the board.
+
 ## What is installed on the tablet
 - Vellum package manager (`/home/root/.vellum`) with xovi 0.3.3, AppLoad 0.6.0,
   qt-resource-rebuilder 19.0.1.

@@ -70,6 +70,9 @@ func parseMenu(screen string) (Question, bool) {
 			text = append([]string{l}, text...)
 		}
 	}
+	for i, t := range text {
+		text[i] = strings.Join(strings.Fields(strings.Trim(t, "│ ")), " ") // screen padding and box edges
+	}
 	return Question{Text: strings.Join(text, "  "), Options: opts}, true
 }
 
