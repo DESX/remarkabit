@@ -85,16 +85,33 @@ def irq_counts():
     return pen, touch
 
 
+def pen_activity(seconds):
+    """Read the pen digitizer for `seconds`: (moved, touched). A pen left in
+    range (on the magnetic edge, say) keeps the interrupt busy while reporting
+    one still position, so look at what it reports, not how often."""
+    import struct
+    raw = subprocess.run(["ssh", HOST, f"timeout {seconds} cat /dev/input/event1"],
+                         capture_output=True).stdout
+    xs, ys, touched = [], [], False
+    for i in range(0, len(raw) - 15, 16):
+        _, _, typ, code, val = struct.unpack("<IIHHi", raw[i:i + 16])
+        if typ == 3 and code == 0: xs.append(val)
+        elif typ == 3 and code == 1: ys.append(val)
+        elif typ == 3 and code == 24 and val > 0: touched = True    # pressure
+        elif typ == 1 and code == 330 and val == 1: touched = True  # BTN_TOUCH
+    spread = max((max(v) - min(v) for v in (xs, ys) if v), default=0)
+    return spread > 100, touched        # 100 units is under 7 screen px
+
+
 def ensure_idle(seconds=4):
     """Refuse to disturb the tablet while a person is using the pen or screen."""
     if os.environ.get("RM_FORCE") == "1":
         return
     a = irq_counts()
-    time.sleep(seconds)
+    moved, touched = pen_activity(seconds)
     b = irq_counts()
-    # The pen interrupt is silent unless the pen is near the screen; the touch
-    # controller ticks about once every 2 s on its own, and fast when touched.
-    if b[0] != a[0] or b[1] - a[1] > seconds:
+    # The touch controller ticks about once every 2 s on its own, and fast when touched.
+    if moved or touched or b[1] - a[1] > seconds + 2:
         sys.exit("rmdrive: the pen or touchscreen is in use on the tablet; not restarting xochitl. "
                  "Try again when it is idle, or set RM_FORCE=1.")
 
@@ -607,6 +624,30 @@ def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260))
     after.save(os.path.join(REPO, "build", f"palm-{re.sub('[^a-z]+', '-', name.lower())}.png"))
 
 
+def ghost_scenario(rep, name="pen hovering over a palm ghost, then writing there"):
+    """A palm rests where the word will go while the pen draws a short line
+    beside it (the touchscreen then cancels the contacts: ghosts), the hand
+    lifts, the pen hovers over that place, then writes the word through it."""
+    pen([(251, 1785), (252, 1785)])
+    time.sleep(1.8)
+    word = cursive_hello(220, 1260)
+    mx, my = word[len(word) // 2]
+    t0 = tablet_now()
+    sh(f"({PROBE} touch palm {mx:.0f} {my:.0f} 1500 3) & sleep 0.3; "
+       f"{PROBE} screen 900 1500 1100 1500; wait; "
+       f"{PROBE} hover " + " ".join(f"{x:.1f} {y:.1f}" for x, y in word[::8]) + "; "
+       f"{PROBE} screen " + " ".join(f"{x:.1f} {y:.1f}" for x, y in word))
+    time.sleep(1.2)
+    after = grab()
+    pts = sample(word, 3)
+    inked, gaps = gaps_in(after, pts)
+    rep.check(f"{name}: no gaps in the word", not gaps,
+              f"{inked}/{len(pts)} points inked, {len(gaps)} gaps" + (f", longest {max(gaps) * 3} px" if gaps else ""))
+    for l in journal(t0):
+        if "pen up" in l:
+            print("      " + re.sub(r"\x1b\[[0-9;]*m", "", l).split("[remarkabit] ", 1)[-1].split(" (")[0])
+
+
 def latency(rep, label, palm=None):
     pen([(251, 1785), (252, 1785)])
     time.sleep(1.8)
@@ -636,6 +677,7 @@ def palm_suite():
         palm_scenario(rep, "finger taps while writing (pad and Clear)",
                       taps=[(0.9, 1150, 1500), (1.5, 251, 1785), (2.0, 1000, 1150)])
         palm_scenario(rep, "fast writing, palm resting", palm=(*beside, 3, 0, 3.0), step=300)
+        ghost_scenario(rep)
         latency(rep, "no palm")
         latency(rep, "palm resting", palm=(900, 1450))
     print("palm suite: " + ("PASS" if rep.ok else "FAIL") + " (injected pen and touch)")

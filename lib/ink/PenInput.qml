@@ -87,6 +87,9 @@ MouseArea {
     // no palm copy has landed in it for ghostMs and the pen is up.
     property var _contacts: ({})
     property int ghostMs: 1500
+    property int ghostMaxMs: 8000       // a ghost never outlives this, however it is fed
+    property real contPx: 25            // a sample this close to the last pen sample (within contMs) is the pen
+    property int contMs: 60
     property int _ncontacts: 0
 
     function _contact(tp, what) {
@@ -107,19 +110,22 @@ MouseArea {
 
     function _alive(c, now) {
         if (c.live) return true;
-        if (c.ghost) return pressed || now - c.seen < ghostMs;
+        if (c.ghost) return now - c.t0 < ghostMaxMs && (_down || now - c.seen < ghostMs);
         return c.until >= now;
     }
 
     // The palm region: inside a live contact's box, a lingering one, or a ghost.
-    function inPalmRegion(x, y) {
+    // follow: the sample was refused during a stroke, so it is a palm copy and a
+    // ghost it lands in may move toward it and stay alive. Hover, taps and pen
+    // samples never feed a ghost (or it could latch onto the pen and follow it).
+    function inPalmRegion(x, y, follow) {
         if (acceptTouch) return false;
         const now = Date.now();
         for (const k in _contacts) {
             const c = _contacts[k];
             if (!_alive(c, now)) { delete _contacts[k]; continue; }
             if (Math.abs(c.x - x) <= c.r && Math.abs(c.y - y) <= c.r) {
-                if (!c.live) { c.seen = now; c.x += (x - c.x) * 0.3; c.y += (y - c.y) * 0.3; }  // follow the hand
+                if (follow && !c.live) { c.seen = now; c.x += (x - c.x) * 0.3; c.y += (y - c.y) * 0.3; }  // follow the hand
                 return true;
             }
         }
@@ -217,7 +223,12 @@ MouseArea {
             if (_down) _reject("synthesized", m.x, m.y);
             return;
         }
-        if (inPalmRegion(m.x, m.y)) {
+        // Continuing the line is the pen: a palm copy lands where the hand is,
+        // away from the nib, never a few px on from the last pen sample.
+        const last = _history.length ? _history[_history.length - 1] : null;
+        const cont = _down && last && Date.now() - last.t <= contMs &&
+                     Math.abs(m.x - last.x) <= contPx && Math.abs(m.y - last.y) <= contPx;
+        if (!cont && inPalmRegion(m.x, m.y, _down)) {
             if (_down) _reject("palm region", m.x, m.y);
             return;
         }

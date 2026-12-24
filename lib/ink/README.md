@@ -34,7 +34,7 @@ the InkLayer's terms only if both have the same geometry.
 | `moves`, `rejected` | counts for the current stroke |
 | `debug` | log every reject, retract and pen up with reasons to the journal (`[remarkabit] pen ...`) |
 | `acceptTouch` | desktop preview: every mouse event is the pen |
-| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `ghostMs` 1500, `reviseMs` 1000, `landSlackMs` 150, `maxJump` 120, `detourMax` 3, `liftMs` 120, `nearMs` 1500 |
+| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `ghostMs` 1500, `reviseMs` 1000, `landSlackMs` 150, `maxJump` 120, `detourMax` 3, `liftMs` 120, `nearMs` 1500, `ghostMaxMs` 8000, `contPx` 25, `contMs` 60 |
 
 ### InkLayer (Item)
 
@@ -97,8 +97,15 @@ So PenInput:
 a joined-up "hello" with injected pen and touch events and checks every 3 px
 of it in the screen buffer: palm resting (1 and 3 contacts), palm landing
 mid-word, palm before the pen, finger taps while writing, fast writing, plus
-pen latency (sample in to pixel in the app's buffer) with and without a palm.
+pen hovering over a palm ghost and then writing through it, plus pen latency
+(sample in to pixel in the app's buffer) with and without a palm.
 Injected events are not the real hardware; a real hand can differ.
 
 Last run (24 Dec 2026): all pass, 0 gaps, 0 palm ink; latency median 12 ms
-(p95 14) without a palm, 20 ms (p95 28) with one.
+(p95 14) without a palm, 23 ms (p95 35) with one.
+
+Ghosts (contacts the touchscreen stopped reporting, and far detours) are fed
+only by samples already refused during a stroke, never by hover, and live at
+most `ghostMaxMs`. A sample within `contPx` of the last pen sample (within
+`contMs`) is always the pen. Before this, a ghost could follow the hovering
+pen and refuse real strokes (seen on the device: 11 to 30 samples of a stroke).
