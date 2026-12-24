@@ -18,7 +18,7 @@ Rectangle {
     function unloading() { gen++; }
 
     property bool debug: true
-    readonly property string api: "http://127.0.0.1:8896/"
+    property string api: "http://127.0.0.1:8896/"   // the link agent (tests point it elsewhere)
 
     // ---- state -------------------------------------------------------------
     property var tabs: []               // [{target, name, cwd, claude}]

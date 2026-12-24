@@ -8,18 +8,13 @@ inside the reMarkable UI, which handles e-ink refresh, via the xovi extension fr
 On the tablet: open the sidebar, tap AppLoad, then tap the app. To close a full-screen app, use its
 Close button or drag from the top centre of the screen down to the middle.
 
-## Layout
-- `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
-- `scripts/`: `build-app.sh`, `deploy.sh`, `rm-host.sh` (USB first, then the link), `rm-reinstall.sh`, `link-provision.sh`.
-- `lib/ink/`: shared pen input and low-latency ink for every app (packed into each app as `import "ink"`).
-- `tools/preview.py`: headless preview at AppLoad's app size (1620x2160), fails on QML warnings; `--solve`, `--bump`, `--free` drive the maze
-  (see its docstring for `--fail-at`, `--sign`, `--records`, `--data` and the other maze v3 options).
-- `tools/rmprobe/` (runs on the tablet) and `tools/rmdrive.py`: injected pen and touch, screen capture from
-  xochitl's frame buffer, opening apps, `make ink-test`.
-- `device/systemd/`: units installed on the tablet. `host/systemd/`: the mini-PC's bridge and tunnel user services.
-- `link/`: the Cloudflare link (Go): `rmlink-bridge` (PC), `rmlink-agent` (tablet), `rmctl` (CLI).
+## The apps
+Open the sidebar, tap AppLoad, then tap an app. Every app has a Close button at the top right (or drag
+down from the top centre of the screen). Write and draw with the pen: a hand resting on the screen
+never leaves ink, and buttons ignore a resting palm while the pen is in use (a finger tap on a button
+works a second after the pen lifts).
 
-## Maze
+### Maze
 Draw from the circle to the star. A bump erases the last stretch of the line; that stretch stays
 as a faint dotted trail with a cross at the wall. Mazes are numbered: maze N of a size is always
 the same maze (`apps/maze/ui/MazeGen.js`, seeded; never change its hash or generator). The clock
@@ -28,7 +23,41 @@ the best time's name written by hand); tap a row to see every time and play that
 Records live on the tablet in `/home/root/.local/share/remarkabit/maze-records.ini` (one JSON
 value); delete that file to reset them.
 
-## Commands
+### Pen chat
+Talk to a Claude Code session on the PC by handwriting.
+1. Tap **Choose a tab** and pick one of the PC's Claude Code tabs (it is remembered next time).
+2. Write in the lined pad and tap **Send**. The PC reads the handwriting and types it into that tab;
+   "You: ..." at the top shows what it read. **Clear** wipes the pad.
+3. The reply replaces the top block when it arrives; long replies have page buttons (◀ ▶). Pictures
+   the agent makes (an SVG or PNG it writes or names) open full screen; **Back** returns to the text.
+4. If the agent stops to ask permission, the question and its choices appear; tap one.
+5. **Mode: Draw** sends a sketch instead of handwriting (the agent gets it as vectors and a picture,
+   and can answer with a drawing).
+
+### Diagram
+Draw a diagram together with an agent.
+- **Pen** draws, **Move** drags anything (the agent's boxes too; their arrows stay attached),
+  **Erase** wipes what you touch, **Undo** steps back through the last changes, yours or the agent's,
+  **New** (tap twice) starts an empty diagram (the old one is archived on the PC).
+- Pick a tab at the top, write a note in the pad at the bottom ("add a box Done after Plan and
+  connect them") and tap **Ask**. The agent sees your note and the diagram, and its changes appear
+  on the board when it is done; its reply shows under the board (tap it to read all of it).
+
+## Back to the normal reMarkable interface
+- **Leave an app**: its Close button. The reMarkable's own screens are unchanged; AppLoad is only an
+  extra entry in the sidebar.
+- **Until the next restart, without xovi or AppLoad**: `ssh rm2 xovi/stock` (the screen goes stock at
+  once; restarting the tablet brings AppLoad back).
+- **For good**: `ssh rm2 systemctl disable remarkabit-xovi`, then restart the tablet. Turn it back on
+  with `systemctl enable remarkabit-xovi`. Also stop the link with `systemctl disable --now remarkabit-link`.
+- **Remove one app**: delete its folder in `/home/root/xovi/exthome/appload/` (e.g. `diagram`), then
+  restart the tablet. Its data, if any, is in `/home/root/.local/share/remarkabit/`.
+- Notebooks and settings are never touched by remarkabit. A full backup from before anything was
+  installed is in `~/backups/remarkable2/20261224/`.
+- After a reMarkable OS update xovi stays off by itself until it is re-checked (see below).
+
+## Rebuilding and deploying
+Everything is built on this PC; heavy builds and tests can run on build01 (`remote 'cd link && go test ./...'`).
 ```
 make tools                  # once: Qt rcc and preview libraries into .tools/ (no sudo)
 make preview APP=maze       # build/maze-preview.png; ARGS="--solve" to trace the solution
@@ -43,14 +72,34 @@ make rotate-key             # new shared key, pushed over the link
 Every build gets an id (`build/<app>/build-id`); the app logs `[remarkabit] build <app> <id>` and shows
 it small in a corner while `debug` is on. AppLoad caches an app's QML until xochitl restarts (or
 until all apps are closed and Reload is tapped), so deploy restarts xochitl. It first checks that the
-pen and touchscreen are idle (`RM_FORCE=1` skips that), and never restarts xochitl more than twice in
-10 minutes: systemd allows 4 starts in 10 minutes, and the next failure runs `remarkable-fail`, which
-reboots the tablet (and right after an OS update would fall back to the other partition).
+pen is not moving and the touchscreen is not touched (`RM_FORCE=1` skips that), and waits rather than
+let xochitl start a fourth time within 10 minutes: systemd allows 4 starts in 10 minutes, and the next
+failure runs `remarkable-fail`, which reboots the tablet (and right after an OS update would fall back to
+the other partition).
 
-Notes for apps: the pen reaches AppLoad apps as mouse events (fingers as synthesized mouse events);
-use `lib/ink/PenInput.qml`, which keeps the grab. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
+Notes for apps: the pen reaches AppLoad apps as mouse events, and a hand on the screen arrives as touch
+points plus mouse moves that look like the pen's; use `lib/ink` (PenInput, InkLayer, TapArea, documented
+in `lib/ink/README.md`), which tells them apart. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
 
-## Pen chat
+Before deploying, `make preview APP=<app>` renders the app headless and fails on QML warnings;
+`cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
+palm-test` checks pen and palm on the tablet (pen chat open); `python3 tools/soak.py 30` runs pen chat
+and Diagram for 30 minutes against a local bridge (memory, polling cost; writes `build/soak.json`).
+The bridge and tablet agent are rebuilt and restarted with `make link-install` (also re-provisions
+the tablet over USB; xochitl is not restarted).
+
+## Layout
+- `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
+- `scripts/`: `build-app.sh`, `deploy.sh`, `rm-host.sh` (USB first, then the link), `rm-reinstall.sh`, `link-provision.sh`.
+- `lib/ink/`: shared pen input and low-latency ink for every app (packed into each app as `import "ink"`).
+- `tools/preview.py`: headless preview at AppLoad's app size (1620x2160), fails on QML warnings; `--solve`, `--bump`, `--free` drive the maze
+  (see its docstring for `--fail-at`, `--sign`, `--records`, `--data` and the other maze v3 options).
+- `tools/rmprobe/` (runs on the tablet) and `tools/rmdrive.py`: injected pen and touch, screen capture from
+  xochitl's frame buffer, opening apps, `make ink-test`.
+- `device/systemd/`: units installed on the tablet. `host/systemd/`: the mini-PC's bridge and tunnel user services.
+- `link/`: the Cloudflare link (Go): `rmlink-bridge` (PC), `rmlink-agent` (tablet), `rmctl` (CLI).
+
+## Pen chat: how it works
 `apps/chat`: write on the tablet, tap Send; the PC reads the handwriting (`claude -p` with the image,
 using this PC's Claude Code login), types the text into the chosen Claude Code tmux tab, and shows that
 session's reply at the top of the screen. The QML calls the link agent on `http://127.0.0.1:8896`
@@ -71,7 +120,7 @@ written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
   question and its choices; tapping one answers it (`chat.answer`), only if the tab still asks exactly
   that question.
 
-## Diagram
+## Diagram: how it works
 `apps/diagram`: one diagram that the person and a Claude Code agent edit together, all vectors
 (format: `docs/diagram-format.md`). The bridge keeps it at `~/.cache/remarkabit/diagrams/current.json`;
 the agent edits that file, the tablet follows it with a long poll (`diagram.get`) and sends its own
@@ -92,8 +141,6 @@ bridge applies when the turn is done, so the agent touches no files and asks no 
   `/home/root/.config/remarkabit/`).
 - This PC's SSH key in `/home/root/.ssh/authorized_keys`.
 
-`xovi/stock` returns the UI to stock until the next boot. Disable `remarkabit-xovi.service` to keep it stock.
-
 ## Remote link (Cloudflare Tunnel)
 The tablet's agent dials `wss://rmlink.ldlas.net/ws`. Cloudflare tunnel `remarkabit`
 (`~/.config/remarkabit/cloudflared.yml`, separate from the ldlas/yak tunnels) forwards only that
@@ -106,7 +153,7 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
   reorder or replay messages. A valid header alone cannot take over the connection: the client must
   send a sealed hello first.
 - Commands are a fixed set: ping, status, deploy (safe tar extraction), restart, logs, set_key. There is no remote shell.
-  The tablet can call the bridge only with `app.chat.*` (pen chat).
+  The tablet can call the bridge only with `app.chat.*` (pen chat) and `app.diagram.*` (Diagram).
 - Rotation: `make rotate-key` makes a new key, sends it over the encrypted link, waits for the tablet to
   reconnect with it, then deletes the old key. No USB needed. `scripts/link-provision.sh` (USB) re-pushes the key and agent.
 - Services on the PC: `systemctl --user status remarkabit-bridge remarkabit-cloudflared`.

@@ -19,7 +19,7 @@ Rectangle {
 
     property bool alive: true
     property bool debug: true
-    readonly property string api: "http://127.0.0.1:8896/"
+    property string api: "http://127.0.0.1:8896/"   // the link agent (tests point it elsewhere)
 
     // ---- diagram state ----------------------------------------------------------
     property string tool: "pen"         // pen, move, erase
