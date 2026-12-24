@@ -28,6 +28,13 @@ sends edit operations. Everything is vectors: items can be moved, deleted and dr
   - `stroke`: freehand ink, `pts` is a flat list x0, y0, x1, y1, ...
   - `line`: straight segments through `pts` (at least 2 points); `arrow`: `"none"` (default),
     `"end"`, `"start"` or `"both"`; optional `dash`: true.
+    A **connector** is a line with `from` and/or `to`, the id of a rect, ellipse or text. That end
+    is not a point: it is where the straight line from the item's centre towards the line's next
+    point (or the other end's centre) leaves the item, worked out whenever it is drawn, so the line
+    stays attached when the item moves. `pts` then holds only the points in between (may be empty or
+    missing when both ends are attached). A connector's `arrow` defaults to `"end"`. If an
+    attached item is gone, that end falls back to the first or last point of `pts`, or the line is
+    not drawn.
   - `rect`, `ellipse`: box `x`, `y`, `w`, `h`; optional `label` (centred text), `r` corner radius (rect).
   - `text`: `x`, `y` is the top left of the text, `text` (may contain `\n`), `size` in px (default 40).
 - Every item may have `lw`, its line width (default 5 for strokes, 4 for everything else); `w` and `h`
@@ -43,7 +50,31 @@ sends edit operations. Everything is vectors: items can be moved, deleted and dr
 - `{"op": "move", "id": "a1", "dx": 40, "dy": -10}`: shift an item (x/y, or every point in `pts`).
 - `{"op": "delete", "id": "u17"}`.
 
-An op naming an id that is not there is skipped.
+An op naming an id that is not there is skipped. Deleting an item does not delete connectors
+attached to it.
+
+## Undo
+
+The bridge keeps the last 50 versions of the file (every change it makes or sees, the agent's
+included). `diagram.undo {}` puts back the version before the latest change, whoever made it, and
+can be repeated; it fails with "nothing to undo" at the start.
+
+## How the agent edits (no files, no permission prompts)
+
+`diagram.ask` puts the whole diagram into the prompt as compact JSON (the person's strokes
+simplified to whole pixels). The agent does not read or write any file. It answers with its text
+and then one fenced block:
+
+    ```diagram
+    {"items": [...all of the agent's items, as they should be now...],
+     "delete": ["u3"], "move": [{"id": "u5", "dx": 0, "dy": 40}]}
+    ```
+
+`items` replaces every item with `by: "agent"` (so leaving one out deletes it; new ones need new ids
+starting with `a`); `delete` and `move` are optional and act on the person's items. When the turn
+is done the bridge applies the block once (one undo step) and removes it from the reply text that
+`chat.reply` returns. An agent may still edit the file directly; that works too, but asks for
+permission.
 
 ## Bridge calls (tablet -> agent on 127.0.0.1:8896 -> link -> bridge)
 
@@ -53,5 +84,8 @@ An op naming an id that is not there is skipped.
 - `diagram.edit {ops}` -> `{rev, doc}`.
 - `diagram.new {}` -> `{rev, doc}`: archives the current diagram and starts an empty one.
 - `diagram.ask {target, strokes | text}` -> `{text, shown, since}`: the handwriting is transcribed
-  (as pen chat does), then sent to the agent's tab with the diagram's path, a PNG of it and this
-  format. The reply is followed with `chat.reply` (and `chat.answer`, `chat.image`) as in pen chat.
+  (as pen chat does), then sent to the agent's tab with the diagram and this format. The reply is
+  followed with `chat.reply` (and `chat.answer`, `chat.image`) as in pen chat; its `diagram`
+  block is applied when the turn is done, and `chat.reply` then also returns `diagram: {applied,
+  error}`.
+- `diagram.undo {}` -> `{rev, doc}`.

@@ -2,12 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"remarkabit/link/internal/tabs"
 )
 
 func sharedHome(t *testing.T) {
@@ -286,13 +290,360 @@ func TestDiagramPNG(t *testing.T) {
 	}
 }
 
+func TestConnectorValidation(t *testing.T) {
+	for _, c := range []struct {
+		item string
+		ok   bool
+	}{
+		{`{"id":"a1","kind":"line","pts":[1,2,3,4]}`, true},
+		{`{"id":"a1","kind":"line","pts":[1,2]}`, false},
+		{`{"id":"a1","kind":"line","from":"a2","pts":[1,2]}`, true},
+		{`{"id":"a1","kind":"line","to":"a2","pts":[1,2]}`, true},
+		{`{"id":"a1","kind":"line","from":"a2"}`, false},
+		{`{"id":"a1","kind":"line","from":"a2","pts":[]}`, false},
+		{`{"id":"a1","kind":"line","from":"a2","to":"a3"}`, true},
+		{`{"id":"a1","kind":"line","from":"a2","to":"a3","pts":[]}`, true},
+		{`{"id":"a1","kind":"line","from":"a2","to":"a3","pts":[5,5,6,6]}`, true},
+		{`{"id":"a1","kind":"line","from":"a2","to":"a3","pts":[5]}`, false},
+		{`{"id":"a1","kind":"line","from":"a2","to":"a3","pts":"x"}`, false},
+		{`{"id":"a1","kind":"line","from":7,"to":"a3"}`, false},
+		{`{"id":"a1","kind":"line","from":"a2","to":["a3"]}`, false},
+		{`{"id":"a1","kind":"line","from":"nosuch","to":"gone","arrow":"both"}`, true},
+	} {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(c.item), &m); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateItem(m); (err == nil) != c.ok {
+			t.Errorf("%s: got %v, want ok=%v", c.item, err, c.ok)
+		}
+	}
+}
+
+func svgNums(t *testing.T, svg, prefix string) []float64 {
+	t.Helper()
+	i := strings.Index(svg, prefix)
+	if i < 0 {
+		t.Fatalf("no %s in\n%s", prefix, svg)
+	}
+	rest := svg[i+len(prefix):]
+	rest = rest[:strings.Index(rest, `"`)]
+	var out []float64
+	for _, f := range strings.FieldsFunc(rest, func(r rune) bool { return r == ' ' || r == ',' }) {
+		var v float64
+		if _, err := fmt.Sscan(f, &v); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 0.6 }
+
+func TestConnectorSVG(t *testing.T) {
+	// a1: rect centre (200,200), half size 100x50. a2: ellipse centre (600,300), radii 100x50.
+	d, err := parseDiagram([]byte(`{"v":1,"items":[
+		{"id":"a1","by":"agent","kind":"rect","x":100,"y":150,"w":200,"h":100},
+		{"id":"a2","by":"agent","kind":"ellipse","x":500,"y":250,"w":200,"h":100},
+		{"id":"c1","by":"agent","kind":"line","from":"a1","to":"a2"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svg := diagramSVG(d)
+	p := svgNums(t, svg, `<polyline points="`)
+	if len(p) != 4 {
+		t.Fatalf("points %v", p)
+	}
+	// Direction (400,100): leaves the rect at x = 300, y = 225.
+	if !near(p[0], 300) || !near(p[1], 225) {
+		t.Errorf("start %v,%v not on the rect's right edge", p[0], p[1])
+	}
+	// Ellipse, direction (-400,-100): t = 1/sqrt(16+4) -> (510.6, 277.6).
+	if !near(p[2], 510.6) || !near(p[3], 277.6) {
+		t.Errorf("end %v,%v", p[2], p[3])
+	}
+	if dx, dy := (p[2]-600)/100, (p[3]-300)/50; math.Abs(dx*dx+dy*dy-1) > 0.02 {
+		t.Errorf("end is not on the ellipse: %v", dx*dx+dy*dy)
+	}
+	// Arrow defaults to end: a head whose tip is at the end point.
+	if !strings.Contains(svg, `<polygon points="`+fnum(p[2])+","+fnum(p[3])) {
+		t.Errorf("no arrow head at the end:\n%s", svg)
+	}
+
+	// With a bend, each end aims at the nearest point; a dangling end falls
+	// back to pts; text has an estimated box; can't-resolve lines are skipped.
+	d, _ = parseDiagram([]byte(`{"v":1,"items":[
+		{"id":"a1","by":"agent","kind":"rect","x":100,"y":150,"w":200,"h":100},
+		{"id":"t1","by":"agent","kind":"text","x":0,"y":0,"text":"ab\nabcd","size":10},
+		{"id":"c1","by":"agent","kind":"line","from":"a1","pts":[200,400],"to":"gone","arrow":"none"},
+		{"id":"c2","by":"agent","kind":"line","from":"t1","pts":[12,100]},
+		{"id":"c3","by":"agent","kind":"line","from":"a1","to":"gone"}]}`))
+	svg = diagramSVG(d)
+	if n := strings.Count(svg, "<polyline"); n != 2 {
+		t.Fatalf("%d polylines:\n%s", n, svg)
+	}
+	if !strings.Contains(svg, `<polyline points="200,250 200,400"`) {
+		t.Errorf("bent/dangling connector:\n%s", svg)
+	}
+	// text box: w = 4*10*0.6 = 24, h = 2*10*1.25 = 25; centre (12,12.5), straight down to y 25.
+	if !strings.Contains(svg, `<polyline points="12,25 12,100"`) {
+		t.Errorf("text connector:\n%s", svg)
+	}
+	if strings.Count(svg, "<polygon") != 1 {
+		t.Errorf("arrows: want only c2's default end arrow:\n%s", svg)
+	}
+
+	// Moving a connector shifts only its pts.
+	m := map[string]any{"id": "c", "kind": "line", "from": "a1", "to": "a2", "pts": []any{1.0, 2.0}}
+	moveItem(m, 10, 10)
+	if m["from"] != "a1" || m["to"] != "a2" || m["pts"].([]any)[0].(float64) != 11 {
+		t.Fatalf("moved %v", m)
+	}
+}
+
+func histLen() int { hist.mu.Lock(); defer hist.mu.Unlock(); histLoad(); return len(hist.vers) }
+
+func TestDiagramUndo(t *testing.T) {
+	sharedHome(t)
+	if _, err := diagramUndo(); err == nil || err.Error() != "nothing to undo" {
+		t.Fatalf("undo on a fresh diagram: %v", err)
+	}
+	var revs []string
+	r, _ := diagramGet("", 0)
+	revs = append(revs, r["rev"].(string))
+	for _, o := range []string{
+		`[{"op":"add","item":{"id":"u1","by":"user","kind":"stroke","pts":[1,1,5,5]}}]`,
+		`[{"op":"add","item":{"id":"u2","by":"user","kind":"stroke","pts":[2,2,6,6]}}]`,
+	} {
+		r, err := diagramEdit(ops(t, o))
+		if err != nil {
+			t.Fatal(err)
+		}
+		revs = append(revs, r["rev"].(string))
+	}
+	// An agent edit of the file is noticed by get and recorded too.
+	agent := `{"v":1,"items":[{"id":"u1","by":"user","kind":"stroke","pts":[1,1,5,5]},{"id":"a1","by":"agent","kind":"text","x":1,"y":1,"text":"hi"}]}`
+	writeAtomic(diagramFile(), []byte(agent))
+	r, _ = diagramGet(revs[2], 0)
+	revs = append(revs, r["rev"].(string))
+	// A broken edit is noticed but not kept as a version.
+	writeAtomic(diagramFile(), []byte(`{"v":1,`))
+	diagramGet("", 0)
+	if n := histLen(); n != 4 {
+		t.Fatalf("history has %d versions, want 4", n)
+	}
+	// Undo from the broken file goes back to the agent's version, then on.
+	want := []string{revs[3], revs[2], revs[1]}
+	for i, w := range want {
+		r, err := diagramUndo()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r["rev"] != w || diagramRev(mustRead(t, diagramFile())) != w {
+			t.Fatalf("undo %d: rev %v, want %v", i+1, r["rev"], w)
+		}
+	}
+	if ids(docOf(t, map[string]any{"doc": json.RawMessage(mustRead(t, diagramFile()))})) != "u1" {
+		t.Fatal("wrong content after undo")
+	}
+	// The history survives a restart.
+	hist.home = ""
+	shared.good, shared.goodHome = nil, ""
+	r, err := diagramUndo()
+	if err != nil || r["rev"] != revs[0] {
+		t.Fatalf("undo after restart: %v %v", r, err)
+	}
+	if _, err := diagramUndo(); err == nil || err.Error() != "nothing to undo" {
+		t.Fatalf("undo at the start: %v", err)
+	}
+	// Undo itself is not recorded, and a new change after undo is.
+	if n := histLen(); n != 0 {
+		t.Fatalf("history %d", n)
+	}
+	diagramEdit(ops(t, `[{"op":"add","item":{"id":"u9","by":"user","kind":"stroke","pts":[1,1]}}]`))
+	if r, err := diagramUndo(); err != nil || r["rev"] != revs[0] {
+		t.Fatalf("undo of an edit after undo: %v %v", r, err)
+	}
+}
+
+func TestDiagramUndoNewAndCap(t *testing.T) {
+	sharedHome(t)
+	for i := 0; i < maxHistory+5; i++ {
+		diagramEdit(ops(t, fmt.Sprintf(`[{"op":"add","item":{"id":"u%d","by":"user","kind":"stroke","pts":[1,1]}}]`, i)))
+	}
+	if n := histLen(); n != maxHistory {
+		t.Fatalf("history %d", n)
+	}
+	if fs, _ := filepath.Glob(filepath.Join(historyDir(), "*.json")); len(fs) != maxHistory {
+		t.Fatalf("%d history files", len(fs))
+	}
+	before := mustRead(t, diagramFile())
+	diagramNew()
+	r, err := diagramUndo()
+	if err != nil || string(r["doc"].(json.RawMessage)) != string(before) {
+		t.Fatalf("undo of new: %v %v", r, err)
+	}
+	if arch, _ := filepath.Glob(filepath.Join(diagramDir(), "archive", "*.json")); len(arch) != 1 {
+		t.Fatal("archive should stay")
+	}
+}
+
 func TestDiagramPrompt(t *testing.T) {
 	sharedHome(t)
-	p := diagramPrompt("make the start box bigger", filepath.Join(diagramDir(), "current.png"))
-	if n := len(p); n > 1300 {
-		t.Fatalf("prompt is %d chars", n)
+	d, err := parseDiagram([]byte(sampleDiagram))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasPrefix(p, "make the start box bigger ") || !strings.Contains(p, diagramFile()) {
+	// A wobbly user stroke along a line is simplified to its ends and rounded.
+	items := d["items"].([]any)
+	items[0].(map[string]any)["pts"] = []any{0.4, 0.0, 10.2, 0.5, 20.0, -0.4, 30.0, 0.3, 40.0, 0.0}
+	items[0].(map[string]any)["pressure"] = []any{1.0}
+	p := tabs.Clean(diagramPrompt("make the start box bigger", d))
+	if !strings.HasPrefix(p, "make the start box bigger "+diagramMarker+" ") {
 		t.Fatal(p)
+	}
+	for _, want := range []string{
+		`{"id":"u17","by":"user","kind":"stroke","pts":[0,0,40,0],"lw":6}`,
+		`"label":"Start & <go>"`,
+		`"text":"first try\nsecond \"line\""`,
+		"```diagram", `"from"`, `"to"`, "Do not read or edit any file", `{"items":[...]}`, `"delete"`, `"move"`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %s:\n%s", want, p)
+		}
+	}
+	for _, bad := range []string{diagramDir(), ".png", "current.json", "pressure"} {
+		if strings.Contains(p, bad) {
+			t.Errorf("prompt has %s:\n%s", bad, p)
+		}
+	}
+	if n := len(diagramFormat); n > 950 {
+		t.Errorf("format part is %d chars", n)
+	}
+
+	// Too big: simplified harder, then boxes only.
+	big := func(n int, amp float64) diagramDoc {
+		var its []any
+		for s := 0; s < n; s++ {
+			var pts []any
+			for i := 0; i < 60; i++ {
+				pts = append(pts, float64(i*10), float64(s*20)+amp*math.Sin(float64(i)))
+			}
+			its = append(its, map[string]any{"id": fmt.Sprintf("u%d", s), "by": "user", "kind": "stroke", "pts": pts})
+		}
+		return diagramDoc{"v": 1.0, "size": []any{1540.0, 1500.0}, "items": its}
+	}
+	if js := compactJSON(big(120, 3), 2, false); len(js) <= maxDiagramJSON {
+		t.Fatalf("test diagram too small at 2 px: %d", len(js))
+	}
+	js, note := compactDiagram(big(120, 3)) // wiggles of 3 px vanish at 4 px tolerance
+	if len(js) > maxDiagramJSON || !strings.Contains(note, "simplified") || strings.Contains(js, "bbox") ||
+		!strings.Contains(js, `{"id":"u5","by":"user","kind":"stroke","pts":[0,100,590,102]}`) {
+		t.Fatalf("%d %s %s", len(js), note, js[:300])
+	}
+	js, note = compactDiagram(big(400, 30))
+	if !strings.Contains(note, "bounding box") || !strings.Contains(js, `{"id":"u0","by":"user","kind":"stroke","bbox":[0,-30,590,60]}`) {
+		t.Fatalf("bbox fallback: %s %s", note, js[:200])
+	}
+	if p := diagramPrompt("x", big(400, 30)); !strings.Contains(p, "bounding box") {
+		t.Fatal("prompt does not say so")
+	}
+}
+
+func TestDiagramBlock(t *testing.T) {
+	sharedHome(t)
+	os.MkdirAll(diagramDir(), 0o700)
+	os.WriteFile(diagramFile(), []byte(`{"v":1,"items":[
+		{"id":"u1","by":"user","kind":"stroke","pts":[1,1,2,2]},
+		{"id":"a1","by":"agent","kind":"rect","x":1,"y":1,"w":10,"h":10},
+		{"id":"u2","by":"user","kind":"stroke","pts":[5,5]},
+		{"id":"a2","by":"agent","kind":"text","x":1,"y":1,"text":"old"},
+		{"id":"u3","by":"user","kind":"stroke","pts":[7,7]}]}`), 0o600)
+	diagramGet("", 0)
+	sent := "fix it " + diagramMarker + " We share a diagram"
+	reply := "Done, I linked them.\n\n```diagram\n" + `{"items":[
+		{"id":"a1","kind":"rect","x":100,"y":1,"w":10,"h":10,"by":"user"},
+		{"id":"u2","kind":"text","x":1,"y":1,"text":"steals u2"},
+		{"kind":"ellipse","x":5,"y":5,"w":5,"h":5},
+		{"id":"a9","kind":"line","from":"a1","to":"a3"}],
+		"delete":["u1","a1"],"move":[{"id":"u3","dx":10,"dy":-2}]}` + "\n```\nSee it on the tablet."
+
+	// Still working: the block is hidden, nothing applied.
+	text, diag := diagramReply("t:1", sent, 42, "working", "Done.\n```diagram\n{\"items\":[")
+	if text != "Done." || diag != nil {
+		t.Fatalf("working: %q %v", text, diag)
+	}
+	text, diag = diagramReply("t:1", sent, 42, "done", reply)
+	if text != "Done, I linked them.\n\nSee it on the tablet." {
+		t.Fatalf("text %q", text)
+	}
+	if diag["applied"] != true || diag["error"] != "" {
+		t.Fatalf("diag %v", diag)
+	}
+	r, _ := diagramGet("", 0)
+	d := docOf(t, r)
+	if got := ids(d); got != "a1,a3,a9,u2,u3" {
+		t.Fatalf("ids %s", got)
+	}
+	its := d["items"].([]any)
+	if a1 := its[0].(map[string]any); a1["by"] != "agent" || a1["x"].(float64) != 100 {
+		t.Fatalf("a1 %v", a1)
+	}
+	if u3 := its[4].(map[string]any); u3["pts"].([]any)[0].(float64) != 17 || u3["pts"].([]any)[1].(float64) != 5 {
+		t.Fatalf("u3 %v", u3)
+	}
+	if u2 := its[3].(map[string]any); u2["kind"] != "stroke" {
+		t.Fatalf("u2 was replaced: %v", u2)
+	}
+	// Applied once: the same turn again changes nothing (and says the same).
+	rev := r["rev"]
+	writeAtomic(diagramFile(), mustRead(t, diagramFile())) // same bytes
+	_, diag = diagramReply("t:1", sent, 42, "done", reply)
+	if r, _ := diagramGet("", 0); r["rev"] != rev || diag["applied"] != true {
+		t.Fatal("applied twice")
+	}
+	applied.home = "" // a restart does not apply it again either
+	diagramReply("t:1", sent, 42, "done", reply)
+	if r, _ := diagramGet("", 0); r["rev"] != rev {
+		t.Fatal("applied again after restart")
+	}
+	// One undo step brings back the diagram before the block.
+	if r, err := diagramUndo(); err != nil || ids(docOf(t, r)) != "u1,a1,u2,a2,u3" {
+		t.Fatalf("undo: %v %v", r, err)
+	}
+	r, _ = diagramGet("", 0)
+	rev = r["rev"]
+
+	// Bad blocks: error, nothing changed.
+	for i, bad := range []string{
+		`{"items":[{"id":"a1","kind":"rect"`,
+		`{"items":[{"id":"a1","kind":"hexagon"}]}`,
+		`{"items":[{"id":"a1","kind":"line","pts":[1,2]}]}`,
+		`{"items":"none"}`,
+		`{"move":[{"id":"u1","dx":1}]}`,
+		`{"delete":[1]}`,
+		`[1,2]`,
+	} {
+		text, diag := diagramReply("t:1", sent, int64(100+i), "done", "Hm.\n```diagram\n"+bad+"\n```")
+		if text != "Hm." || diag["applied"] != false || diag["error"] == "" {
+			t.Errorf("%s: %q %v", bad, text, diag)
+		}
+		if r, _ := diagramGet("", 0); r["rev"] != rev {
+			t.Errorf("%s changed the diagram", bad)
+		}
+	}
+	// No items key: the agent's items stay; only the last block counts.
+	text, diag = diagramReply("t:1", sent, 200, "done",
+		"A\n```diagram\n{\"delete\":[\"u2\"]}\n```\nB\n```diagram\n{\"delete\":[\"u3\"]}\n```")
+	if text != "A\n\nB" || diag["applied"] != true {
+		t.Fatalf("%q %v", text, diag)
+	}
+	if r, _ := diagramGet("", 0); ids(docOf(t, r)) != "u1,a1,u2,a2" {
+		t.Fatalf("ids %s", ids(docOf(t, r)))
+	}
+	// Not a diagram prompt: text untouched, nothing applied.
+	if text, diag := diagramReply("t:1", "hello", 300, "done", "x\n```diagram\n{}\n```"); diag != nil || !strings.Contains(text, "```diagram") {
+		t.Fatal("applied a block for a plain chat prompt")
 	}
 }

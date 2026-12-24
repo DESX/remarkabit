@@ -2,13 +2,19 @@ package main
 
 // The shared diagram (docs/diagram-format.md): one diagram that the person,
 // on the tablet's diagram app, and a Claude Code agent edit together. It lives
-// in ~/.cache/remarkabit/diagrams/current.json; the agent edits that file
-// directly, the tablet sends edit operations through the bridge.
+// in ~/.cache/remarkabit/diagrams/current.json; the tablet sends edit
+// operations through the bridge, the agent answers with a diagram block (or
+// may edit that file directly).
 //
 //	app.diagram.get  {rev, wait}               -> {rev, doc, error}
 //	app.diagram.edit {ops}                     -> {rev, doc}
 //	app.diagram.new  {}                        -> {rev, doc}
 //	app.diagram.ask  {target, strokes | text}  -> {text, shown, since}
+//	app.diagram.undo {}                        -> {rev, doc}
+//
+// The agent gets the diagram as JSON in the prompt and answers with a
+// diagram block that app.chat.reply applies (shared_agent.go); undo steps
+// back through the file's recent versions (shared_history.go).
 //
 // rev is a hash of the file's bytes. When the file does not parse or is not
 // a valid diagram (a bad agent edit), get returns the last good diagram
@@ -90,25 +96,22 @@ func writeAtomic(path string, b []byte) error {
 }
 
 // readDiagramFile returns current.json's bytes, creating an empty diagram if
-// there is none.
+// there is none, and records a change someone else made (shared_history.go).
 func readDiagramFile() ([]byte, error) {
-	b, err := os.ReadFile(diagramFile())
-	if err == nil {
-		return b, nil
+	if _, err := os.Stat(diagramFile()); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		shared.mu.Lock()
+		if _, err := os.Stat(diagramFile()); errors.Is(err, os.ErrNotExist) {
+			if err := writeAtomic(diagramFile(), []byte(emptyDiagram+"\n")); err != nil {
+				shared.mu.Unlock()
+				return nil, err
+			}
+		}
+		shared.mu.Unlock()
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	shared.mu.Lock()
-	defer shared.mu.Unlock()
-	if b, err := os.ReadFile(diagramFile()); err == nil {
-		return b, nil
-	}
-	b = []byte(emptyDiagram + "\n")
-	if err := writeAtomic(diagramFile(), b); err != nil {
-		return nil, err
-	}
-	return b, nil
+	return readObserved()
 }
 
 // parseDiagram decodes and validates a diagram.
@@ -186,7 +189,11 @@ func validateItem(m map[string]any) error {
 		return nil
 	}
 	pts := func(minPts int) error {
-		arr, ok := m["pts"].([]any)
+		raw, has := m["pts"]
+		if !has && minPts == 0 {
+			return nil
+		}
+		arr, ok := raw.([]any)
 		if !ok || len(arr)%2 != 0 || len(arr) < 2*minPts {
 			return fmt.Errorf("%s needs \"pts\" as a flat list of at least %d x, y pairs", where, minPts)
 		}
@@ -202,7 +209,15 @@ func validateItem(m map[string]any) error {
 	case "stroke":
 		errs = append(errs, pts(1))
 	case "line":
-		errs = append(errs, pts(2), str("arrow"))
+		// A connector (from and/or to: ids of items) needs fewer points:
+		// each attached end stands for one.
+		need := 2
+		for _, k := range []string{"from", "to"} {
+			if _, has := m[k]; has {
+				need--
+			}
+		}
+		errs = append(errs, str("from"), str("to"), pts(need), str("arrow"))
 		if a, ok := m["arrow"].(string); ok && a != "none" && a != "end" && a != "start" && a != "both" {
 			errs = append(errs, fmt.Errorf(`%s: "arrow" must be none, end, start or both`, where))
 		}
@@ -431,7 +446,7 @@ func diagramEdit(ops []json.RawMessage) (map[string]any, error) {
 		}
 		break
 	}
-	if err := writeAtomic(diagramFile(), out); err != nil {
+	if err := writeDiagram(out); err != nil {
 		return nil, err
 	}
 	setGood(out)
@@ -441,19 +456,9 @@ func diagramEdit(ops []json.RawMessage) (map[string]any, error) {
 func diagramNew() (map[string]any, error) {
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
-	if _, err := os.Stat(diagramFile()); err == nil {
-		arch := filepath.Join(diagramDir(), "archive")
-		if err := os.MkdirAll(arch, 0o700); err != nil {
-			return nil, err
-		}
-		name := filepath.Join(arch, time.Now().Format("20060102-150405.000")+".json")
-		if err := os.Rename(diagramFile(), name); err != nil {
-			return nil, err
-		}
-		log.Printf("diagram: archived as %s", name)
-	}
+	name := filepath.Join(diagramDir(), "archive", time.Now().Format("20060102-150405.000")+".json")
 	out := []byte(emptyDiagram + "\n")
-	if err := writeAtomic(diagramFile(), out); err != nil {
+	if err := histArchive(name, out); err != nil {
 		return nil, err
 	}
 	setGood(out)
@@ -548,6 +553,111 @@ func arrowHead(b *strings.Builder, x0, y0, x1, y1, w float64) {
 		fnum(x1), fnum(y1), fnum(bx+px), fnum(by+py), fnum(bx-px), fnum(by-py))
 }
 
+func isConnector(m map[string]any) bool {
+	_, f := m["from"]
+	_, t := m["to"]
+	return f || t
+}
+
+// box is an item a connector can attach to: its bounding box and shape.
+type box struct {
+	x, y, w, h float64
+	ellipse    bool
+}
+
+func (b box) centre() (float64, float64) { return b.x + b.w/2, b.y + b.h/2 }
+
+// boxOf returns the box of a rect, ellipse or text (its size estimated from
+// the characters: 0.6 size wide, 1.25 size a line).
+func boxOf(m map[string]any) (box, bool) {
+	if m == nil {
+		return box{}, false
+	}
+	switch m["kind"] {
+	case "rect", "ellipse":
+		return box{numOr(m, "x", 0), numOr(m, "y", 0), numOr(m, "w", 0), numOr(m, "h", 0), m["kind"] == "ellipse"}, true
+	case "text":
+		text, _ := m["text"].(string)
+		size := numOr(m, "size", 40)
+		lines := strings.Split(text, "\n")
+		longest := 0
+		for _, l := range lines {
+			longest = max(longest, len([]rune(l)))
+		}
+		return box{numOr(m, "x", 0), numOr(m, "y", 0), float64(longest) * size * 0.6, float64(len(lines)) * size * 1.25, false}, true
+	}
+	return box{}, false
+}
+
+// edge is where the ray from b's centre towards (tx, ty) leaves b.
+func (b box) edge(tx, ty float64) (float64, float64) {
+	cx, cy := b.centre()
+	dx, dy := tx-cx, ty-cy
+	hw, hh := b.w/2, b.h/2
+	if (dx == 0 && dy == 0) || hw <= 0 || hh <= 0 {
+		return cx, cy
+	}
+	var t float64
+	if b.ellipse {
+		t = 1 / math.Sqrt((dx/hw)*(dx/hw)+(dy/hh)*(dy/hh))
+	} else {
+		t = math.Inf(1)
+		if dx != 0 {
+			t = hw / math.Abs(dx)
+		}
+		if dy != 0 {
+			t = math.Min(t, hh/math.Abs(dy))
+		}
+	}
+	return cx + dx*t, cy + dy*t
+}
+
+// linePoints is the flat point list a line is drawn through. A connector's
+// attached ends are worked out from the items they name; an end whose item
+// is gone falls back to the first or last point of pts. ok is false when
+// fewer than two points result.
+func linePoints(m map[string]any, byID map[string]map[string]any) ([]float64, bool) {
+	p := ptsOf(m)
+	attached := func(k string) (box, bool) {
+		id, ok := m[k].(string)
+		if !ok {
+			return box{}, false
+		}
+		return boxOf(byID[id])
+	}
+	from, hasFrom := attached("from")
+	to, hasTo := attached("to")
+	var out []float64
+	if hasFrom {
+		var tx, ty float64
+		switch {
+		case len(p) >= 2:
+			tx, ty = p[0], p[1]
+		case hasTo:
+			tx, ty = to.centre()
+		default:
+			return nil, false
+		}
+		x, y := from.edge(tx, ty)
+		out = append(out, x, y)
+	}
+	out = append(out, p...)
+	if hasTo {
+		var tx, ty float64
+		switch {
+		case len(p) >= 2:
+			tx, ty = p[len(p)-2], p[len(p)-1]
+		case hasFrom:
+			tx, ty = from.centre()
+		default:
+			return nil, false
+		}
+		x, y := to.edge(tx, ty)
+		out = append(out, x, y)
+	}
+	return out, len(out) >= 4
+}
+
 // diagramSVG draws the diagram black on white, in its own coordinates.
 func diagramSVG(d diagramDoc) string {
 	W, H := 1540.0, 1500.0
@@ -560,6 +670,14 @@ func diagramSVG(d diagramDoc) string {
 	b.WriteString(`<rect width="100%" height="100%" fill="white"/>` + "\n")
 	b.WriteString(`<g fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round" font-family="sans-serif">` + "\n")
 	items, _ := d["items"].([]any)
+	byID := map[string]map[string]any{}
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			if id, ok := m["id"].(string); ok {
+				byID[id] = m
+			}
+		}
+	}
 	for _, it := range items {
 		m, ok := it.(map[string]any)
 		if !ok {
@@ -587,8 +705,8 @@ func diagramSVG(d diagramDoc) string {
 				svgText(&b, label, x+w/2, top, labelSize, "middle")
 			}
 		case "line":
-			p := ptsOf(m)
-			if len(p) < 4 {
+			p, ok := linePoints(m, byID)
+			if !ok {
 				continue
 			}
 			w := numOr(m, "lw", 4)
@@ -598,6 +716,9 @@ func diagramSVG(d diagramDoc) string {
 			}
 			fmt.Fprintf(&b, `<polyline points="%s" stroke-width="%s"%s/>`+"\n", polyPoints(p), fnum(w), dash)
 			arrow, _ := m["arrow"].(string)
+			if _, has := m["arrow"]; !has && isConnector(m) {
+				arrow = "end"
+			}
 			n := len(p)
 			if arrow == "end" || arrow == "both" {
 				arrowHead(&b, p[n-4], p[n-3], p[n-2], p[n-1], w)
@@ -641,21 +762,6 @@ func renderDiagram() (string, error) {
 	return out, nil
 }
 
-// diagramPrompt is typed into the agent's tab after the person's words.
-func diagramPrompt(words, png string) string {
-	pic := ""
-	if png != "" {
-		pic = fmt.Sprintf(" (picture: %s)", png)
-	}
-	return words + " [shared diagram] We share a diagram that I see live on my reMarkable: " + diagramFile() + pic +
-		`. Format: {"v":1,"size":[w,h],"items":[...]}, pixels, origin top left, y down, later items on top. ` +
-		`Items: rect/ellipse {x,y,w,h,label} (rect may have r, corner radius); line {pts:[x0,y0,x1,y1,...],arrow:"none"|"end"|"start"|"both",dash:true}; ` +
-		`text {x,y (top left),text (\n for new lines),size (px, default 40)}; stroke {pts} is freehand ink. Any item may have lw, its line width (default 4, strokes 5). ` +
-		`Every item has a unique "id" and "by"; yours: ids starting with "a" and by "agent". ` +
-		`To change the diagram, edit that file: keep my items and any fields you don't know, and write the whole file back as valid JSON; I see your changes at once. ` +
-		`Reply briefly in text.`
-}
-
 func diagramAsk(target string, strokes [][]float64, text string) (map[string]any, error) {
 	if err := checkTarget(target); err != nil {
 		return nil, err
@@ -673,12 +779,11 @@ func diagramAsk(target string, strokes [][]float64, text string) (map[string]any
 			return nil, errors.New("could not read the writing")
 		}
 	}
-	png, err := renderDiagram()
+	_, d, _, _, err := loadDiagram()
 	if err != nil {
-		log.Printf("diagram: no picture for the agent: %v", err)
-		png = ""
+		return nil, err
 	}
-	prompt := tabs.Clean(diagramPrompt(words, png))
+	prompt := tabs.Clean(diagramPrompt(words, d))
 	since, err := tabs.Send(target, prompt)
 	if err != nil {
 		return nil, err
@@ -708,6 +813,8 @@ func (b *bridge) diagramCall(kind string, raw json.RawMessage) (any, error) {
 		return diagramEdit(req.Ops)
 	case "app.diagram.new":
 		return diagramNew()
+	case "app.diagram.undo":
+		return diagramUndo()
 	case "app.diagram.ask":
 		var req struct {
 			Target  string      `json:"target"`

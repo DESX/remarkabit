@@ -10,9 +10,17 @@ Item {
     property real dx: 0
     property real dy: 0
     property bool selected: false
+    property var world: null            // the board: world.find(id), world.rev bumps when items move
 
     readonly property var it: { try { return JSON.parse(json); } catch (e) { return {}; } }
-    readonly property var bb: Geo.bbox(it)
+    // A connector depends on the items it is attached to, so it is redrawn
+    // when they change or move (world.rev); nothing else is.
+    readonly property var segs: {
+        const conn = Geo.isConnector(it);
+        if (conn && world) world.rev;
+        return Geo.segments(it, conn && world ? world.find : null);
+    }
+    readonly property var bb: Geo.bbox(it, segs)
     readonly property real lw: Geo.width(it)
     x: bb.x + dx
     y: bb.y + dy
@@ -21,7 +29,7 @@ Item {
 
     // strokes, lines, ellipses
     Repeater {
-        model: Geo.segments(shape.it)
+        model: shape.segs
         Rectangle {
             required property var modelData
             readonly property real len: Math.sqrt((modelData[2] - modelData[0]) * (modelData[2] - modelData[0]) +

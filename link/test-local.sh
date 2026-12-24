@@ -44,6 +44,12 @@ assert a["ok"] and b["ok"], (a,b)
 it=a["data"]["doc"]["items"]; assert [i["id"] for i in it]==["u1"] and it[0]["note"]=="kept", it
 assert b["data"]["doc"]["items"]==[] and a["data"]["rev"]!=b["data"]["rev"]' "$r1" "$r2" \
   && pass "app API: diagram.edit add then delete round-trips" || fail "diagram.edit: $r1 $r2"
+r3=$(curl -s -X POST -d '{}' $api/diagram.undo)
+python3 -c '
+import json,sys; a,u=json.loads(sys.argv[1]),json.loads(sys.argv[2])
+assert u["ok"], u
+assert u["data"]["rev"]==a["data"]["rev"] and [i["id"] for i in u["data"]["doc"]["items"]]==["u1"], (a,u)' "$r1" "$r3" \
+  && pass "app API: diagram.undo after an edit restores the previous rev" || fail "diagram.undo: $r1 $r3"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' $api/deploy)
 [[ $code == 404 ]] && pass "app API: only allowlisted calls allowed" || fail "app API allowed deploy ($code)"
 

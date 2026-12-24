@@ -10,8 +10,52 @@ function boxed(it) { return it.kind === "rect" || it.kind === "ellipse"; }
 function textLines(it) { return String(it.text || "").split("\n"); }
 function textSize(it) { return num(it.size, 40); }
 
-// Bounding box {x, y, w, h} of what the item draws, line width included.
-function bbox(it) {
+function isConnector(it) { return it.kind === "line" && (typeof it.from === "string" || typeof it.to === "string"); }
+
+// The box an item occupies, for attaching connectors (rect, ellipse, text).
+function body(it) {
+    if (!it) return null;
+    if (boxed(it)) return { x: num(it.x, 0), y: num(it.y, 0), w: num(it.w, 0), h: num(it.h, 0), round: it.kind === "ellipse" };
+    if (it.kind === "text") { const b = bbox(it); return { x: b.x, y: b.y, w: b.w, h: b.h, round: false }; }
+    return null;
+}
+
+// Where the ray from the body's centre towards (tx, ty) leaves the body.
+function exitPoint(b, tx, ty) {
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2, dx = tx - cx, dy = ty - cy;
+    if (dx === 0 && dy === 0) return [cx, cy];
+    let t;
+    if (b.round) t = 1 / Math.sqrt((dx / (b.w / 2 || 1)) ** 2 + (dy / (b.h / 2 || 1)) ** 2);
+    else t = Math.min(dx !== 0 ? (b.w / 2) / Math.abs(dx) : Infinity, dy !== 0 ? (b.h / 2) / Math.abs(dy) : Infinity);
+    t = Math.min(t, 1);
+    return [cx + dx * t, cy + dy * t];
+}
+
+// The points a line goes through; for a connector its attached ends are
+// worked out from the items find(id) returns (null if they can't be).
+function linePoints(it, find) {
+    const p = pts(it);
+    if (!isConnector(it)) return p;
+    const a = typeof it.from === "string" && find ? body(find(it.from)) : null;
+    const b = typeof it.to === "string" && find ? body(find(it.to)) : null;
+    const centre = bb => [bb.x + bb.w / 2, bb.y + bb.h / 2];
+    const out = p.slice();
+    if (a) {
+        const toward = p.length ? p[0] : b ? centre(b) : null;
+        if (!toward) return [];
+        out.unshift(exitPoint(a, toward[0], toward[1]));
+    }
+    if (b) {
+        const toward = p.length ? p[p.length - 1] : a ? centre(a) : null;
+        if (!toward) return [];
+        out.push(exitPoint(b, toward[0], toward[1]));
+    }
+    return out.length >= 2 ? out : [];
+}
+
+// Bounding box {x, y, w, h} of what the item draws, line width included;
+// segs: its segments, if already worked out (connectors need them).
+function bbox(it, segs) {
     const pad = width(it) / 2 + 2;
     if (boxed(it)) return { x: num(it.x, 0) - pad, y: num(it.y, 0) - pad, w: num(it.w, 0) + 2 * pad, h: num(it.h, 0) + 2 * pad };
     if (it.kind === "text") {
@@ -19,7 +63,7 @@ function bbox(it) {
         const longest = ls.reduce((m, l) => Math.max(m, l.length), 1);
         return { x: num(it.x, 0), y: num(it.y, 0), w: longest * s * 0.6 + 8, h: ls.length * s * 1.25 + 4 };
     }
-    const segs = segments(it);
+    if (!segs) segs = segments(it);
     if (segs.length === 0) return { x: 0, y: 0, w: 0, h: 0 };
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const s of segs) {
@@ -38,17 +82,17 @@ function pts(it) {
 
 // Straight segments [x0, y0, x1, y1] (absolute) that draw a stroke, line or
 // ellipse; [] for rect and text, which are drawn as a Rectangle and a Text.
-function segments(it) {
+function segments(it, find) {
     const out = [];
     if (it.kind === "stroke" || it.kind === "line") {
-        const p = pts(it);
+        const p = it.kind === "line" ? linePoints(it, find) : pts(it);
         if (p.length === 1) out.push([p[0][0], p[0][1], p[0][0], p[0][1]]);
         for (let i = 1; i < p.length; i++) {
             if (it.dash) dashed(out, p[i - 1], p[i], 18, 12);
             else out.push([p[i - 1][0], p[i - 1][1], p[i][0], p[i][1]]);
         }
         if (it.kind === "line" && p.length >= 2) {
-            const a = it.arrow || "none";
+            const a = it.arrow || (isConnector(it) ? "end" : "none");
             if (a === "end" || a === "both") head(out, p[p.length - 2], p[p.length - 1], width(it));
             if (a === "start" || a === "both") head(out, p[1], p[0], width(it));
         }
@@ -92,12 +136,13 @@ function distToSeg(x, y, s) {
 }
 
 // Is (x, y) on the item, within `slop` px?
-function hit(it, x, y, slop) {
-    const b = bbox(it);
+function hit(it, x, y, slop, find) {
+    const segs = segments(it, find);
+    const b = bbox(it, segs);
     if (x < b.x - slop || y < b.y - slop || x > b.x + b.w + slop || y > b.y + b.h + slop) return false;
     if (boxed(it) || it.kind === "text") return true;      // anywhere in the box
     const r = slop + width(it) / 2;
-    return segments(it).some(s => distToSeg(x, y, s) <= r);
+    return segs.some(s => distToSeg(x, y, s) <= r);
 }
 
 // A copy of the item moved by dx, dy.

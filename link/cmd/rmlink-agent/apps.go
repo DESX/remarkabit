@@ -28,6 +28,7 @@ var appCalls = map[string]time.Duration{
 	"diagram.get":  60 * time.Second, // long poll, up to 40 s
 	"diagram.edit": 20 * time.Second,
 	"diagram.new":  20 * time.Second,
+	"diagram.undo": 20 * time.Second,
 	"diagram.ask":  150 * time.Second, // handwriting -> text, then the picture
 }
 

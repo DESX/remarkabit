@@ -6,7 +6,7 @@ package main
 //
 //	app.chat.tabs  {}                                        -> {tabs: [Tab]}
 //	app.chat.send  {target, strokes: [[x,y,x,y,...]], mode}  -> {text, shown, since}
-//	app.chat.reply {target, sent, since, wait, have}         -> {state, text, pictures}
+//	app.chat.reply {target, sent, since, wait, have}         -> {state, text, pictures, question?, diagram?}
 //	app.chat.image {id}                                      -> {png (base64), w, h}
 //	app.chat.answer {target, n, question}                    -> {}
 //
@@ -16,6 +16,12 @@ package main
 //	app.diagram.edit {ops}                     -> {rev, doc}
 //	app.diagram.new  {}                        -> {rev, doc}
 //	app.diagram.ask  {target, strokes | text}  -> {text, shown, since}
+//	app.diagram.undo {}                        -> {rev, doc}
+//
+// The reply to diagram.ask is followed with app.chat.reply like any other.
+// Its text never shows the agent's diagram block (shared_agent.go); once the
+// turn is done the block is applied, once, and the reply also carries
+// diagram {applied, error} (error says why nothing was changed).
 //
 // State "asking": the tab shows a numbered menu (a permission prompt); reply
 // carries it as question {text, options: [{n, label}]}, and app.chat.answer
@@ -162,13 +168,17 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			if r.Question != nil {
 				asked = r.Question.Text
 			}
-			if r.State == "done" || r.Text != req.Have || asked != req.Asked || !time.Now().Before(end) {
-				out := map[string]any{"state": r.State, "text": r.Text, "pictures": []picture{}}
+			text, diag := diagramReply(req.Target, req.Sent, req.Since, r.State, r.Text)
+			if r.State == "done" || text != req.Have || asked != req.Asked || !time.Now().Before(end) {
+				out := map[string]any{"state": r.State, "text": text, "pictures": []picture{}}
 				if r.Question != nil {
 					out["question"] = r.Question
 				}
+				if diag != nil {
+					out["diagram"] = diag
+				}
 				if r.State == "done" {
-					out["pictures"] = picturesFor(r.Text, r.Files, r.Cwd)
+					out["pictures"] = picturesFor(text, r.Files, r.Cwd)
 				}
 				return out, nil
 			}

@@ -77,10 +77,12 @@ written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
 the agent edits that file, the tablet follows it with a long poll (`diagram.get`) and sends its own
 changes as operations (`diagram.edit`: add, move, delete). On the tablet: **Pen** draws (a stroke
 becomes an item once the pen rests a second, after palm rejection has had its say), **Move** drags any
-item, the agent's too, **Erase** wipes items, **New** (tap twice) archives the diagram and starts
-afresh. Write a note in the pad and tap **Ask**: it is read like pen chat's handwriting and sent to the
-chosen tab with the diagram's path, a picture of it and the format (`diagram.ask`); the reply and any
-permission question show below the board.
+item, the agent's too, **Undo** steps back through the last changes, whoever made them (the bridge keeps
+50 versions), **New** (tap twice) archives the diagram and starts afresh. Lines can be connectors
+(`from`/`to` an item), which stay attached when that item moves. Write a note in the pad and tap
+**Ask**: it is read like pen chat's handwriting and sent to the chosen tab together with the diagram
+itself as compact JSON (`diagram.ask`). The agent answers with a fenced `diagram` block, which the
+bridge applies when the turn is done, so the agent touches no files and asks no permission.
 
 ## What is installed on the tablet
 - Vellum package manager (`/home/root/.vellum`) with xovi 0.3.3, AppLoad 0.6.0,

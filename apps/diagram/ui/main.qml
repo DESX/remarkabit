@@ -42,6 +42,25 @@ Rectangle {
 
     ListModel { id: items }             // {iid, json}: the diagram's items, in drawing order
 
+    // What connectors see: find(id) gives an item as it is drawn now (a dragged
+    // item at its dragged place); rev bumps whenever any item changes or moves.
+    QtObject {
+        id: boardWorld
+        property int rev: 0
+        function find(id) {
+            for (let i = 0; i < items.count; i++) {
+                if (items.get(i).iid !== id) continue;
+                const it = root.itemAt(i);
+                if (i === drag.index) {
+                    const s = shapes.itemAt(i);
+                    if (s && (s.dx || s.dy)) return Geo.shifted(it, s.dx, s.dy);
+                }
+                return it;
+            }
+            return null;
+        }
+    }
+
     function call(name, body, done) {
         const x = new XMLHttpRequest();
         x.onreadystatechange = function () {
@@ -75,6 +94,7 @@ Rectangle {
                 if (items.get(k).json !== js) items.setProperty(k, "json", js);
             }
         }
+        boardWorld.rev++;
         if (debug) console.log("[remarkabit] diagram " + items.count + " items rev " + rev);
     }
 
@@ -138,7 +158,7 @@ Rectangle {
 
     function topHit(x, y) {
         for (let i = items.count - 1; i >= 0; i--)
-            if (Geo.hit(itemAt(i), x, y, 16)) return i;
+            if (Geo.hit(itemAt(i), x, y, 16, boardWorld.find)) return i;
         return -1;
     }
 
@@ -159,6 +179,7 @@ Rectangle {
             if (drag.index < 0) return;
             const s = shapes.itemAt(drag.index);
             s.dx = x - drag.sx; s.dy = y - drag.sy;
+            boardWorld.rev++;                // attached connectors follow
             return;
         }
         eraseAt(x, y);
@@ -174,6 +195,7 @@ Rectangle {
             const moved = Geo.shifted(itemAt(i), dx, dy);
             items.setProperty(i, "json", JSON.stringify(moved));
             s.dx = 0; s.dy = 0;
+            boardWorld.rev++;
             const id = items.get(i).iid;
             if (Math.abs(dx) + Math.abs(dy) >= 1) edit([{ op: "move", id: id, dx: dx, dy: dy }]);
             if (held) { const d = held; held = null; applyDoc(d); }
@@ -187,6 +209,7 @@ Rectangle {
         if (i < 0) return;
         drag.erased.push(items.get(i).iid);
         items.remove(i);
+        boardWorld.rev++;
         live.cleanRefresh();            // wipe the e-ink cleanly where it was
     }
 
@@ -249,7 +272,10 @@ Rectangle {
             if (r.data.text && r.data.text !== have) replyText = plain(r.data.text);
             if (r.data.state === "done") {
                 waiting = false;
-                status = "Reply from " + targetName + ".";
+                const dg = r.data.diagram;
+                status = dg && dg.error ? "The agent's drawing did not work: " + dg.error
+                       : dg && dg.applied ? targetName + " changed the diagram. Undo puts it back."
+                       : "Reply from " + targetName + ".";
             } else {
                 poll(myGen, tgt, sent, since, r.data.text || have);
             }
@@ -270,6 +296,18 @@ Rectangle {
     function plain(t) {
         return t.replace(/```[a-z]*\n?/g, "").replace(/\*\*|__|`/g, "").replace(/^#+\s*/gm, "")
                 .replace(/^\s*[-*]\s+/gm, "• ").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+    }
+
+    function undo() {
+        commitInk(function () {
+            call("diagram.undo", {}, function (r) {
+                if (!r.ok) { status = r.error === "nothing to undo" ? "Nothing to undo." : "Not undone: " + r.error; return; }
+                live.cleanRefresh();
+                rev = r.data.rev;
+                applyDoc(r.data.doc);
+                status = "Undone.";
+            });
+        });
     }
 
     property bool confirmNew: false
@@ -298,17 +336,18 @@ Rectangle {
         id: bar
         x: 40; y: 30
         spacing: 16
-        BigButton { objectName: "toolPen"; width: 170; label: "Pen"; primary: root.tool === "pen"; onTapped: root.setTool("pen") }
-        BigButton { objectName: "toolMove"; width: 190; label: "Move"; primary: root.tool === "move"; onTapped: root.setTool("move") }
-        BigButton { objectName: "toolErase"; width: 190; label: "Erase"; primary: root.tool === "erase"; onTapped: root.setTool("erase") }
-        BigButton { objectName: "newDiagram"; width: 170; label: root.confirmNew ? "Sure?" : "New"; primary: root.confirmNew; onTapped: root.startNew() }
+        BigButton { objectName: "toolPen"; width: 150; label: "Pen"; primary: root.tool === "pen"; onTapped: root.setTool("pen") }
+        BigButton { objectName: "toolMove"; width: 170; label: "Move"; primary: root.tool === "move"; onTapped: root.setTool("move") }
+        BigButton { objectName: "toolErase"; width: 170; label: "Erase"; primary: root.tool === "erase"; onTapped: root.setTool("erase") }
+        BigButton { objectName: "undo"; width: 170; label: "Undo"; onTapped: root.undo() }
+        BigButton { objectName: "newDiagram"; width: 150; label: root.confirmNew ? "Sure?" : "New"; primary: root.confirmNew; onTapped: root.startNew() }
         BigButton {
-            width: 1540 - 16 * 5 - 170 - 190 - 190 - 170 - 180
-            fontSize: 40
+            width: 1540 - 16 * 6 - 150 - 170 - 170 - 170 - 150 - 170
+            fontSize: 38
             label: root.targetName ? "To: " + root.targetName + " ▾" : "Choose a tab ▾"
             onTapped: { picker.visible = !picker.visible; if (picker.visible) root.loadTabs(); }
         }
-        BigButton { width: 180; label: "Close"; onTapped: root.close() }
+        BigButton { width: 170; label: "Close"; onTapped: root.close() }
     }
 
     // ---- the board ---------------------------------------------------------------
@@ -323,7 +362,7 @@ Rectangle {
         Repeater {
             id: shapes
             model: items
-            Shape { json: model.json }
+            Shape { json: model.json; world: boardWorld }
         }
         InkLayer {
             id: live
