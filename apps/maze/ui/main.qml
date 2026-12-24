@@ -1,9 +1,14 @@
 // Maze: draw a line with the pen from the dot to the star, like in a notebook.
 // Touching a wall shows a bump and erases the last stretch of the line, so the
-// child carries on from a safe point. AppLoad app for the reMarkable 2.
+// child carries on from a safe point; the erased stretch stays as a faint
+// dotted trail, so at the end you can see every place you bumped.
+// Mazes are numbered (maze N of a size is always the same maze), timed from
+// the moment the pen touches the start, and kept in a records table, where a
+// new best time is signed in handwriting. AppLoad app for the reMarkable 2.
 import QtQuick
 import "ink"
 import "BuildInfo.js" as BuildInfo
+import "MazeGen.js" as MazeGen
 
 Rectangle {
     id: root
@@ -22,11 +27,13 @@ Rectangle {
     // ---- settings ---------------------------------------------------------
     readonly property var levels: [
         // forgive: how far ink may overlap a wall before it counts (fraction of the ink's radius)
-        { name: "Easy",   cols: 5,  rows: 7,  forgive: 1.0 },
-        { name: "Medium", cols: 8,  rows: 11, forgive: 0.7 },
-        { name: "Hard",   cols: 12, rows: 16, forgive: 0.45 }
+        // key: names the size in maze numbers and records; never change it.
+        { name: "Easy",   key: "easy",   cols: 5,  rows: 7,  forgive: 1.0 },
+        { name: "Medium", key: "medium", cols: 8,  rows: 11, forgive: 0.7 },
+        { name: "Hard",   key: "hard",   cols: 12, rows: 16, forgive: 0.45 }
     ]
     property int level: 0
+    property int mazeNumber: 1
     readonly property int cols: levels[level].cols
     readonly property int rows: levels[level].rows
     readonly property real rollbackDistance: 140   // px of line erased after a bump (~1.6 cm)
@@ -38,6 +45,20 @@ Rectangle {
     property bool won: false
     property int bumps: 0
     readonly property int goalCell: cols * rows - 1
+
+    // Timing: starts when the pen first touches the start circle.
+    property real startedAt: 0          // Date.now() at the start, 0 = not started
+    property real elapsed: 0            // ms, ticks while playing, final time once won
+
+    // Records, saved on the tablet (see Store.qml):
+    //   mazes[key] = { lv, n, plays, times: [{ms, at}], best, sig }   key = "easy-7"
+    property var mazes: ({})
+    property int recordsRev: 0          // bumped on every change, for bindings
+    property bool newBest: false        // this finish set the maze's best time
+    property bool signing: false        // the win card is asking for a name
+    property bool cardHidden: false     // the win card is tucked away to look at the maze
+    property real prevBest: 0           // the best time before this finish (0 = none)
+    property var prevSig: null
 
     // ---- geometry ---------------------------------------------------------------
     readonly property real cell: Math.floor(Math.min(board.width / cols, board.height / rows))
@@ -52,29 +73,16 @@ Rectangle {
     function dist(ax, ay, bx, by) { return Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); }
 
     function generate() {
-        const n = cols * rows;
-        const w = new Array(n).fill(15);
-        const seen = new Array(n).fill(false);
-        const stack = [0];
-        seen[0] = true;
-        while (stack.length > 0) {
-            const c = stack[stack.length - 1];
-            const x = c % cols, y = Math.floor(c / cols);
-            const options = [];
-            if (y > 0 && !seen[c - cols]) options.push([c - cols, 1, 4]);
-            if (x < cols - 1 && !seen[c + 1]) options.push([c + 1, 2, 8]);
-            if (y < rows - 1 && !seen[c + cols]) options.push([c + cols, 4, 1]);
-            if (x > 0 && !seen[c - 1]) options.push([c - 1, 8, 2]);
-            if (options.length === 0) { stack.pop(); continue; }
-            const o = options[Math.floor(Math.random() * options.length)];
-            w[c] &= ~o[1];
-            w[o[0]] &= ~o[2];
-            seen[o[0]] = true;
-            stack.push(o[0]);
-        }
-        walls = w;
+        walls = MazeGen.generate(cols, rows, levels[level].key, mazeNumber);
         ink.clear();
         doodle.clear();
+        fails.clear();
+        startedAt = 0;
+        elapsed = 0;
+        newBest = false;
+        signing = false;
+        cardHidden = false;
+        sigPadItem.clear();
         bumpTimer.stop();
         freeInk = false;
         strayed = false;
@@ -92,12 +100,77 @@ Rectangle {
         const p = board.mapToItem(root, 0, 0);
         console.log("[remarkabit] maze geometry " + JSON.stringify({
             build: BuildInfo.id, rootW: width, rootH: height, boardX: p.x, boardY: p.y,
-            ox: ox, oy: oy, cell: cell, cols: cols, rows: rows, walls: walls }));
+            ox: ox, oy: oy, cell: cell, cols: cols, rows: rows, number: mazeNumber, walls: walls }));
     }
 
+    // ---- which maze -------------------------------------------------------------
+    function recordKey(lv, n) { return levels[lv].key + "-" + n; }
+    function isFinished(lv, n) { return mazes[recordKey(lv, n)] !== undefined; }
+    // The first maze after `after` at this size that was never finished.
+    function nextNumber(lv, after) {
+        let n = after + 1;
+        while (isFinished(lv, n)) n++;
+        return n;
+    }
+    // A size button: the first unfinished maze of that size.
+    // New maze / Next maze (no argument): the next unfinished one after this.
     function newMaze(lv) {
-        if (lv !== undefined) level = lv;
+        if (lv !== undefined) { level = lv; mazeNumber = nextNumber(lv, 0); }
+        else mazeNumber = nextNumber(level, mazeNumber);
         generate();
+    }
+    // A given maze (from the records), or this one again.
+    function playMaze(lv, n) {
+        level = lv;
+        mazeNumber = n;
+        generate();
+    }
+
+    // ---- records ----------------------------------------------------------------
+    function loadRecords() {
+        if (!store.item) { console.log("[remarkabit] maze records: no store, not saving"); return; }
+        try {
+            const json = store.item.load();
+            const data = json ? JSON.parse(json) : null;
+            mazes = data && data.mazes ? data.mazes : {};
+        } catch (e) {
+            console.log("[remarkabit] maze records unreadable: " + e);
+            mazes = {};
+        }
+        recordsRev++;
+        if (debug) console.log("[remarkabit] maze records " + Object.keys(mazes).length + " from " + store.item.path);
+    }
+    function saveRecords() {
+        recordsRev++;
+        if (store.item) store.item.save(JSON.stringify({ v: 1, mazes: mazes }));
+    }
+
+    function finish() {
+        won = true;
+        elapsed = Date.now() - startedAt;
+        const ms = Math.round(elapsed);
+        const key = recordKey(level, mazeNumber);
+        const r = mazes[key] || { lv: level, n: mazeNumber, plays: 0, times: [], best: 0, sig: null };
+        prevBest = r.plays > 0 ? r.best : 0;
+        prevSig = r.sig || null;
+        r.plays++;
+        r.times.push({ ms: ms, at: Date.now() });
+        if (r.times.length > 50) r.times.splice(0, r.times.length - 50);
+        newBest = prevBest === 0 || ms < prevBest;
+        if (newBest) { r.best = ms; r.sig = null; }
+        mazes[key] = r;
+        saveRecords();
+        signing = newBest;
+        console.log("[remarkabit] maze finished " + key + " in " + ms + "ms, plays " + r.plays + (newBest ? ", new best" : ""));
+    }
+
+    function saveSignature() {
+        const r = mazes[recordKey(level, mazeNumber)];
+        if (r && newBest) {
+            r.sig = sigPadItem.signature();
+            saveRecords();
+        }
+        signing = false;
     }
 
     // ---- collision ----------------------------------------------------------
@@ -147,6 +220,7 @@ Rectangle {
 
     function startPath(x, y) {
         if (!ink.hasStroke) ink.begin(cx(0), cy(0));
+        if (startedAt === 0) { startedAt = Date.now(); elapsed = 0; }
         if (freeInk) eraseFree();
         freeInk = false;
         strayed = false;
@@ -167,6 +241,9 @@ Rectangle {
     }
 
     function penMove(x, y) {
+        // After a cancel (the system took the pen) moves can still arrive, with
+        // no pen-up to come that would erase free ink: ignore them.
+        if (!penInput.pressed) return;
         if (drawing) { pathTo(x, y); return; }
         // Free ink coming back to where the path carries on joins it again.
         if (canJoin(x, y, 0.8)) { startPath(x, y); return; }
@@ -180,9 +257,14 @@ Rectangle {
         freeInk = false;
     }
 
-    // Both ink layers cover the board, so both switch to the clean waveform.
-    function eraseFree() {
+    // The ink layers all cover the board, so they all switch to the clean waveform.
+    function cleanAll() {
         ink.cleanRefresh();
+        doodle.cleanRefresh();
+        fails.cleanRefresh();
+    }
+    function eraseFree() {
+        cleanAll();
         doodle.clear();
     }
 
@@ -203,7 +285,7 @@ Rectangle {
             }
         }
         ink.add(x, y);
-        if (dist(x, y, cx(goalCell), cy(goalCell)) <= cell * 0.38) won = true;
+        if (dist(x, y, cx(goalCell), cy(goalCell)) <= cell * 0.38) finish();
     }
 
     function bumped(px, py) {
@@ -213,49 +295,92 @@ Rectangle {
         bump.y = py - bump.height / 2;
         bump.visible = true;
         bumpTimer.restart();
-        doodle.cleanRefresh();
+        cleanAll();
+        keepFailure(px, py);
         ink.rollback(rollbackDistance);
         console.log("[remarkabit] maze bump " + bumps + " path now " + Math.round(ink.length) + "px at move " + penInput.moves + " y=" + Math.round(py));
     }
 
-    // ---- top bar ----------------------------------------------------------------
-    component BigButton: Rectangle {
-        id: btn
-        property string label
-        property bool selected: false
-        signal tapped
-        height: 120
-        radius: 18
-        border.width: 5
-        border.color: "black"
-        color: selected ? "black" : "white"
-        Text {
-            anchors.centerIn: parent
-            text: btn.label
-            color: btn.selected ? "white" : "black"
-            font.pixelSize: 44
-            font.bold: true
+    // The stretch a bump is about to erase stays as a faint dotted trail up to
+    // the wall, with a small cross where the line touched it.
+    function keepFailure(px, py) {
+        const pts = ink.points();
+        if (pts.length === 0) return;
+        const d = [0];
+        for (let i = 1; i < pts.length; i++) d.push(d[i - 1] + dist(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y));
+        const target = Math.max(0, d[d.length - 1] - rollbackDistance);
+        let k = pts.length - 1;
+        while (k > 0 && d[k] > target) k--;     // the point the rollback keeps
+        const line = [];
+        for (let i = k; i < pts.length; i++) line.push({ x: pts[i].x, y: pts[i].y });
+        line.push({ x: px, y: py });
+        // A dot every `gap` px along the line, from the kept end to the wall.
+        const gap = fails.thickness * 2.4;
+        let carry = gap;                        // no dot on the kept end: the line carries on there
+        for (let i = 1; i < line.length; i++) {
+            const a = line[i - 1], b = line[i], len = dist(a.x, a.y, b.x, b.y);
+            let t = carry;
+            while (t <= len) {
+                const x = a.x + (b.x - a.x) * t / len, y = a.y + (b.y - a.y) * t / len;
+                fails.begin(x, y);
+                fails.end();
+                t += gap;
+            }
+            carry = t - len;
         }
-        MouseArea { anchors.fill: parent; onClicked: btn.tapped() }
+        const s = Math.max(10, inkWidth * 0.8);
+        fails.begin(px - s, py - s); fails.add(px + s, py + s); fails.end();
+        fails.begin(px - s, py + s); fails.add(px + s, py - s); fails.end();
     }
 
+    // ---- top bar ----------------------------------------------------------------
     Row {
         id: bar
         anchors.top: parent.top
         anchors.topMargin: 30
         anchors.horizontalCenter: parent.horizontalCenter
-        spacing: 22
+        spacing: 20
         Repeater {
             model: root.levels.length
             BigButton {
-                width: 230
+                width: 220
                 label: root.levels[index].name
                 selected: root.level === index
                 onTapped: root.newMaze(index)
             }
         }
-        BigButton { width: 300; label: "New maze"; onTapped: root.newMaze() }
-        BigButton { width: 200; label: "Close"; onTapped: root.close() }
+        BigButton { width: 280; label: "New maze"; onTapped: root.newMaze() }
+        BigButton { objectName: "recordsButton"; width: 250; label: "Records"; onTapped: records.visible = true }
+        BigButton { width: 190; label: "Close"; onTapped: root.close() }
+    }
+
+    // Under the buttons: the maze's number, a tip, and the clock.
+    Text {
+        id: numberLabel
+        objectName: "numberLabel"
+        anchors.left: parent.left
+        anchors.leftMargin: 50
+        anchors.verticalCenter: tip.verticalCenter
+        text: "Maze " + root.mazeNumber
+        font.pixelSize: 48
+        font.bold: true
+    }
+    Text {
+        id: clock
+        objectName: "clock"
+        anchors.right: parent.right
+        anchors.rightMargin: 50
+        anchors.verticalCenter: tip.verticalCenter
+        text: MazeGen.formatTime(root.elapsed)
+        font.pixelSize: 48
+        font.bold: true
+        color: root.startedAt > 0 ? "black" : "#909090"
+    }
+    Timer {
+        interval: 1000
+        repeat: true
+        running: root.startedAt > 0 && !root.won
+        onTriggered: root.elapsed = Date.now() - root.startedAt
     }
 
     Text {
@@ -263,8 +388,17 @@ Rectangle {
         anchors.top: bar.bottom
         anchors.topMargin: 18
         anchors.horizontalCenter: parent.horizontalCenter
+        height: 60
+        verticalAlignment: Text.AlignVCenter
         font.pixelSize: 36
-        text: root.won ? "" : bump.visible ? "Bump! Carry on from the end of your line."
+        font.bold: root.won
+        MouseArea {
+            anchors.fill: parent
+            enabled: root.won && root.cardHidden
+            onClicked: root.cardHidden = false
+        }
+        text: root.won ? (root.cardHidden ? "You did it in " + MazeGen.formatTime(root.elapsed) + "! Tap here for the card." : "")
+              : bump.visible ? "Bump! Carry on from the end of your line."
               : !ink.hasStroke ? (root.strayed ? "Start on the circle, then draw to the star."
                                                : "Put the pen on the circle and draw to the star.")
               : root.strayed && !root.drawing ? "Carry on from the end of your line." : ""
@@ -280,6 +414,8 @@ Rectangle {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: 40
+        // Hidden under the records, so its fast pen waveform does not apply there.
+        visible: !records.visible
 
         onWidthChanged: { wallCanvas.requestPaint(); Qt.callLater(root.logGeometry); }
         onHeightChanged: { wallCanvas.requestPaint(); Qt.callLater(root.logGeometry); }
@@ -322,6 +458,15 @@ Rectangle {
                 ctx.closePath();
                 ctx.fill();
             }
+        }
+
+        // Failed attempts: dotted, faint, under the line.
+        InkLayer {
+            id: fails
+            objectName: "fails"
+            anchors.fill: parent
+            thickness: Math.max(5, Math.round(root.inkWidth * 0.5))
+            color: "#808080"
         }
 
         InkLayer {
@@ -391,36 +536,129 @@ Rectangle {
     Timer {
         id: bumpTimer
         interval: 1200
-        onTriggered: { ink.cleanRefresh(); doodle.cleanRefresh(); bump.visible = false; }
+        onTriggered: { root.cleanAll(); bump.visible = false; }
     }
 
     // ---- "you did it" -----------------------------------------------------------
     Rectangle {
-        visible: root.won
+        id: winCard
+        objectName: "winCard"
+        visible: root.won && !root.cardHidden && !records.visible
         anchors.horizontalCenter: board.horizontalCenter
         anchors.verticalCenter: board.verticalCenter
-        width: 900
-        height: 560
+        width: 1100
+        height: winColumn.height + 120
         radius: 30
         color: "white"
         border.width: 8
         border.color: "black"
+        // Taps on the card stay on the card.
+        MouseArea { anchors.fill: parent }
         Column {
+            id: winColumn
             anchors.centerIn: parent
-            spacing: 50
+            width: parent.width - 120
+            spacing: 34
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: "You did it!"
                 font.pixelSize: 110
                 font.bold: true
             }
-            BigButton {
+            Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: 460
-                label: "Play again"
-                onTapped: root.newMaze()
+                text: "Maze " + root.mazeNumber + " in " + MazeGen.formatTime(root.elapsed)
+                font.pixelSize: 64
+                font.bold: true
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                visible: root.newBest
+                text: root.prevBest > 0 ? "New best time! (was " + MazeGen.formatTime(root.prevBest) + ")"
+                                        : "Your first time on this maze!"
+                font.pixelSize: 48
+            }
+
+            // A new best: sign your name.
+            Text {
+                visible: root.signing
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Write your name:"
+                font.pixelSize: 48
+                font.bold: true
+            }
+            SignaturePad {
+                id: sigPadItem
+                objectName: "sigPad"
+                visible: root.signing
+                width: parent.width
+                height: 300
+                debug: root.debug
+                acceptTouch: root.acceptTouch
+            }
+            Row {
+                visible: root.signing
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 40
+                BigButton { width: 300; label: "Clear"; onTapped: sigPadItem.clear() }
+                BigButton {
+                    objectName: "sigDone"
+                    width: 300
+                    label: "Done"
+                    selected: !sigPadItem.empty
+                    onTapped: root.saveSignature()
+                }
+            }
+
+            // Otherwise: the best so far, and what next.
+            Row {
+                visible: !root.signing && !root.newBest && root.prevBest > 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 24
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Best " + MazeGen.formatTime(root.prevBest)
+                    font.pixelSize: 48
+                }
+                SignatureView {
+                    visible: root.prevSig !== null
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 420
+                    height: 120
+                    sig: root.prevSig
+                }
+            }
+            SignatureView {
+                visible: !root.signing && root.newBest && sig !== null
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 600
+                height: 150
+                sig: { root.recordsRev; const r = root.mazes[root.recordKey(root.level, root.mazeNumber)]; return r && r.sig ? r.sig : null; }
+            }
+            Row {
+                visible: !root.signing
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 30
+                BigButton { objectName: "seeMaze"; width: 310; fontSize: 40; label: "See my maze"; onTapped: root.cardHidden = true }
+                BigButton { width: 300; fontSize: 40; label: "Try again"; onTapped: root.playMaze(root.level, root.mazeNumber) }
+                BigButton { objectName: "nextMaze"; width: 300; fontSize: 40; label: "Next maze"; onTapped: root.newMaze() }
             }
         }
+    }
+
+    // ---- records ------------------------------------------------------------------
+    Loader { id: store; source: "Store.qml" }
+
+    Records {
+        id: records
+        objectName: "records"
+        visible: false
+        anchors.fill: parent
+        levels: root.levels
+        mazes: root.mazes
+        rev: root.recordsRev
+        onBack: visible = false
+        onPlay: (lv, n) => { visible = false; root.playMaze(lv, n); }
     }
 
     Text {
@@ -435,6 +673,7 @@ Rectangle {
 
     Component.onCompleted: {
         console.log("[remarkabit] build " + BuildInfo.app + " " + BuildInfo.id + " size " + width + "x" + height);
-        generate();
+        loadRecords();
+        newMaze(0);
     }
 }
