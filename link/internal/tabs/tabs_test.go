@@ -202,3 +202,19 @@ func TestLive(t *testing.T) {
 		t.Fatalf("got %+v", r)
 	}
 }
+
+func TestTurnCollectsWrittenFiles(t *testing.T) {
+	log := `{"type":"user","timestamp":"2026-12-24T10:00:00Z","message":{"content":"draw me a box"}}
+{"type":"assistant","uuid":"a1","timestamp":"2026-12-24T10:00:01Z","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Write","input":{"file_path":"/home/u/box.svg","content":"<svg/>"}}]}}
+{"type":"assistant","uuid":"a2","timestamp":"2026-12-24T10:00:02Z","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/home/u/other.png"}}]}}
+{"type":"assistant","uuid":"a3","timestamp":"2026-12-24T10:00:03Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done: box.svg"}]}}
+{"type":"system","subtype":"turn_duration","timestamp":"2026-12-24T10:00:04Z"}
+`
+	tr, ok := parseTurn(strings.NewReader(log), "draw me a box", time.Time{})
+	if !ok || tr.state(busyNo) != StateDone {
+		t.Fatalf("turn not found or not done: %+v", tr)
+	}
+	if len(tr.files) != 1 || tr.files[0] != "/home/u/box.svg" {
+		t.Errorf("files: %q (want only the written box.svg)", tr.files)
+	}
+}

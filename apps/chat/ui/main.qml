@@ -31,6 +31,12 @@ Rectangle {
     property string youWrote: ""
     property int gen: 0                 // bumps on every send, so stale polls stop
     property int page: 0                // the reply page shown
+    property bool drawMode: false       // Send sends a drawing (vectors), not handwriting
+    property var pictures: []           // the reply's pictures [{id, name}]
+    property var pictureData: ({})      // id -> data: URL, once fetched
+    property int viewing: -1            // the picture shown full screen, -1 for none
+    property var question: null         // the tab asks this (a permission prompt): {text, options}
+    property var pollArgs: null         // the reply being followed: [gen, target, sent, since]
 
     function call(name, body, done) {
         const x = new XMLHttpRequest();
@@ -77,27 +83,42 @@ Rectangle {
     function send() {
         if (!target || busy || !ink.strokeCount && !ink.hasStroke) return;
         const strokes = ink.strokes();
+        const draw = drawMode;
         const myGen = ++gen;
         busy = true;
         waiting = false;
-        status = "Reading your writing…";
+        status = draw ? "Sending your drawing…" : "Reading your writing…";
         if (debug) console.log("[remarkabit] chat send " + strokes.length + " strokes to " + target);
-        call("chat.send", { target: target, strokes: strokes }, function (r) {
+        const req = { target: target, strokes: strokes };
+        if (draw) { req.mode = "draw"; req.size = [pad.width, pad.height]; }
+        call("chat.send", req, function (r) {
             if (myGen !== gen) return;
             busy = false;
             if (!r.ok) { status = "Not sent: " + r.error; return; }
             ink.clear();
-            youWrote = r.data.text;
+            youWrote = r.data.shown || r.data.text;
+            pictures = [];
+            viewing = -1;
             status = targetName + " is working…";
             waiting = true;
+            question = null;
             poll(myGen, target, r.data.text, r.data.since, "");
         });
     }
 
     function poll(myGen, tgt, sent, since, have) {
-        call("chat.reply", { target: tgt, sent: sent, since: since, wait: 25, have: have }, function (r) {
+        pollArgs = [myGen, tgt, sent, since];
+        const asked = question ? question.text : "";
+        call("chat.reply", { target: tgt, sent: sent, since: since, wait: 25, have: have, asked: asked }, function (r) {
             if (myGen !== gen) return;
             if (!r.ok) { status = "Lost the reply: " + r.error; waiting = false; return; }
+            if (r.data.state === "asking" && r.data.question) {
+                question = r.data.question;
+                status = targetName + " is asking you:";
+            } else if (question) {
+                question = null;
+                status = targetName + " is working…";
+            }
             if (r.data.text && r.data.text !== have) {
                 const first = replyText === "" || have === "";
                 replyText = plain(r.data.text);
@@ -105,11 +126,38 @@ Rectangle {
             }
             if (r.data.state === "done") {
                 waiting = false;
+                showPictures(r.data.pictures || []);
                 status = "Reply from " + targetName + ". Write again below.";
             } else {
                 poll(myGen, tgt, sent, since, r.data.text || have);
             }
         });
+    }
+
+    function answer(n) {
+        if (!question || !pollArgs) return;
+        const q = question;
+        status = "Answering…";
+        call("chat.answer", { target: pollArgs[1], n: n, question: q.text }, function (r) {
+            if (!r.ok) { status = "Not answered: " + r.error; return; }
+            if (question === q) question = null;
+            status = targetName + " is working…";
+        });
+    }
+
+    function showPictures(list) {
+        pictures = list;
+        if (list.length === 0) return;
+        for (const p of list) {
+            if (pictureData[p.id]) continue;
+            call("chat.image", { id: p.id }, function (r) {
+                if (!r.ok) { status = "Could not load " + p.name + ": " + r.error; return; }
+                const d = Object.assign({}, pictureData);
+                d[p.id] = "data:image/png;base64," + r.data.png;
+                pictureData = d;
+            });
+        }
+        viewing = 0;                    // a reply with pictures opens on the first
     }
 
     // Markdown read badly on paper: drop the symbols, keep the words.
@@ -129,6 +177,8 @@ Rectangle {
         property string label
         property bool primary: false
         property bool enabledLook: true
+        property int fontSize: 44
+        property bool wrap: false       // up to two lines, for long labels
         signal tapped
         height: 120
         radius: 18
@@ -140,9 +190,11 @@ Rectangle {
             width: parent.width - 30
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
+            wrapMode: btn.wrap ? Text.WordWrap : Text.NoWrap
+            maximumLineCount: btn.wrap ? 2 : 1
             text: btn.label
             color: btn.primary && btn.enabledLook ? "white" : btn.enabledLook ? "black" : "#a0a0a0"
-            font.pixelSize: 44
+            font.pixelSize: btn.fontSize
             font.bold: true
         }
         TapArea { anchors.fill: parent; debug: root.debug; onTapped: btn.tapped() }
@@ -209,18 +261,27 @@ Rectangle {
         }
         Row {
             id: pager
-            visible: pageView.pages > 1
+            visible: pageView.pages > 1 || root.pictures.length > 0
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.margins: 16
             spacing: 20
+            BigButton {
+                objectName: "showPictures"
+                visible: root.pictures.length > 0
+                width: 330; height: 90
+                label: root.pictures.length === 1 ? "Picture" : root.pictures.length + " pictures"
+                onTapped: root.viewing = 0
+            }
             Text {
+                visible: pageView.pages > 1
                 anchors.verticalCenter: parent.verticalCenter
                 text: "Page " + (Math.min(root.page, pageView.pages - 1) + 1) + " of " + pageView.pages
                 font.pixelSize: 32
             }
             BigButton {
                 objectName: "pagePrev"
+                visible: pageView.pages > 1
                 width: 150; height: 90
                 label: "◀"
                 enabledLook: root.page > 0
@@ -228,10 +289,51 @@ Rectangle {
             }
             BigButton {
                 objectName: "pageNext"
+                visible: pageView.pages > 1
                 width: 150; height: 90
                 label: "▶"
                 enabledLook: root.page < pageView.pages - 1
                 onTapped: root.page = Math.min(pageView.pages - 1, root.page + 1)
+            }
+        }
+    }
+
+    // ---- a question from the tab (permission prompt), over the reply -----------
+    Rectangle {
+        id: questionCard
+        objectName: "questionCard"
+        visible: root.question !== null
+        x: replyBox.x; y: replyBox.y
+        width: replyBox.width; height: replyBox.height
+        radius: 18
+        border.width: 6
+        color: "white"
+        MouseArea { anchors.fill: parent }
+        Column {
+            x: 30; y: 26
+            width: parent.width - 60
+            spacing: 18
+            Text {
+                width: parent.width
+                text: root.question ? root.question.text : ""
+                wrapMode: Text.WrapAnywhere
+                maximumLineCount: 6
+                elide: Text.ElideRight
+                font.pixelSize: 38
+                font.bold: true
+            }
+            Repeater {
+                model: root.question ? root.question.options : []
+                BigButton {
+                    required property var modelData
+                    objectName: "answer" + modelData.n
+                    width: parent.width
+                    height: 110
+                    fontSize: 36
+                    wrap: true
+                    label: modelData.n + ".  " + modelData.label
+                    onTapped: root.answer(modelData.n)
+                }
             }
         }
     }
@@ -255,8 +357,8 @@ Rectangle {
         border.color: "black"
         radius: 18
         clip: true
-        Repeater {          // faint lines to write on
-            model: Math.max(0, Math.floor(pad.height / 130))
+        Repeater {          // faint lines to write on (none for drawing)
+            model: root.drawMode ? 0 : Math.max(0, Math.floor(pad.height / 130))
             Rectangle { x: 30; width: pad.width - 60; y: 130 * (index + 1) - 10; height: 2; color: "#c8c8c8" }
         }
         InkLayer {
@@ -279,17 +381,23 @@ Rectangle {
 
     Row {
         x: 40; y: parent.height - 40 - 120
-        spacing: 40
+        spacing: 30
         BigButton {
-            width: 500
+            width: 380
             label: "Clear"
             enabledLook: ink.strokeCount > 0 || ink.hasStroke
             onTapped: ink.clear()
         }
         BigButton {
-            width: 1620 - 80 - 40 - 500
+            objectName: "modeButton"
+            width: 380
+            label: root.drawMode ? "Mode: Draw" : "Mode: Write"
+            onTapped: root.drawMode = !root.drawMode
+        }
+        BigButton {
+            width: 1620 - 80 - 30 * 2 - 380 * 2
             primary: true
-            label: root.busy ? "Reading…" : "Send"
+            label: root.busy ? (root.drawMode ? "Sending…" : "Reading…") : root.drawMode ? "Send drawing" : "Send"
             enabledLook: !root.busy && root.target !== "" && (ink.strokeCount > 0 || ink.hasStroke)
             onTapped: root.send()
         }
@@ -323,6 +431,62 @@ Rectangle {
         }
     }
 
+
+    // ---- a reply's pictures, full screen ----------------------------------------
+    Rectangle {
+        id: viewer
+        objectName: "viewer"
+        visible: root.viewing >= 0 && root.viewing < root.pictures.length
+        anchors.fill: parent
+        color: "white"
+        readonly property var pic: visible ? root.pictures[root.viewing] : null
+        MouseArea { anchors.fill: parent }     // nothing underneath takes taps
+        Row {
+            id: viewerBar
+            x: 40; y: 30
+            spacing: 22
+            Text {
+                width: 1620 - 80 - 22 * 3 - 150 * 2 - 200
+                height: 120
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideMiddle
+                font.pixelSize: 40
+                font.bold: true
+                text: viewer.pic ? viewer.pic.name + (root.pictures.length > 1
+                      ? "   (" + (root.viewing + 1) + " of " + root.pictures.length + ")" : "") : ""
+            }
+            BigButton {
+                width: 150; label: "◀"
+                visible: root.pictures.length > 1
+                enabledLook: root.viewing > 0
+                onTapped: root.viewing = Math.max(0, root.viewing - 1)
+            }
+            BigButton {
+                width: 150; label: "▶"
+                visible: root.pictures.length > 1
+                enabledLook: root.viewing < root.pictures.length - 1
+                onTapped: root.viewing = Math.min(root.pictures.length - 1, root.viewing + 1)
+            }
+            BigButton { objectName: "viewerBack"; width: 200; label: "Back"; onTapped: root.viewing = -1 }
+        }
+        Image {
+            id: picture
+            x: 40; y: viewerBar.y + viewerBar.height + 30
+            width: parent.width - 80
+            height: parent.height - y - 40
+            fillMode: Image.PreserveAspectFit
+            asynchronous: true
+            smooth: true
+            source: viewer.pic && root.pictureData[viewer.pic.id] ? root.pictureData[viewer.pic.id] : ""
+        }
+        Text {
+            anchors.centerIn: picture
+            visible: picture.status !== Image.Ready
+            text: picture.status === Image.Error ? "This picture could not be shown." : "Loading the picture…"
+            font.pixelSize: 40
+            color: "#707070"
+        }
+    }
 
     Loader { id: store; source: "Store.qml" }
 

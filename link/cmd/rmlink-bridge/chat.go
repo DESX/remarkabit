@@ -4,9 +4,20 @@ package main
 // it into text with Claude (claude -p, using this PC's Claude Code login),
 // types it into the chosen tmux tab, and reads that session's reply.
 //
-//	app.chat.tabs  {}                                  -> {tabs: [Tab]}
-//	app.chat.send  {target, strokes: [[x,y,x,y,...]]}  -> {text, since}
-//	app.chat.reply {target, sent, since, wait}         -> {state, text}
+//	app.chat.tabs  {}                                        -> {tabs: [Tab]}
+//	app.chat.send  {target, strokes: [[x,y,x,y,...]], mode}  -> {text, shown, since}
+//	app.chat.reply {target, sent, since, wait, have}         -> {state, text, pictures}
+//	app.chat.image {id}                                      -> {png (base64), w, h}
+//	app.chat.answer {target, n, question}                    -> {}
+//
+// State "asking": the tab shows a numbered menu (a permission prompt); reply
+// carries it as question {text, options: [{n, label}]}, and app.chat.answer
+// picks option n, only if the tab still asks exactly that question.
+//
+// mode "write" (default): the strokes are handwriting, transcribed to text.
+// mode "draw": the strokes are a drawing; it is saved as SVG, JSON and PNG
+// (see diagram.go) and the agent is told where, so it can read the vectors.
+// A reply's pictures (images.go) come once the turn is done.
 
 import (
 	"context"
@@ -67,6 +78,8 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			Target  string      `json:"target"`
 			Strokes [][]float64 `json:"strokes"`
 			Text    string      `json:"text"` // already text (tests, or a typed fallback)
+			Mode    string      `json:"mode"` // "write" (default) or "draw"
+			Size    []float64   `json:"size"` // the drawing area, w and h (draw mode)
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
@@ -75,7 +88,23 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		text := strings.TrimSpace(req.Text)
-		if text == "" {
+		shown := ""
+		if req.Mode == "draw" {
+			if len(req.Strokes) == 0 {
+				return nil, errors.New("nothing drawn")
+			}
+			d, err := saveDrawing(req.Strokes, req.Size)
+			if err != nil {
+				return nil, err
+			}
+			shown = fmt.Sprintf("(a drawing, %d strokes)", len(req.Strokes))
+			if text != "" { // a note with the drawing
+				shown = text + " " + shown
+				text = text + "\n\n" + d.prompt()
+			} else {
+				text = d.prompt()
+			}
+		} else if text == "" {
 			if len(req.Strokes) == 0 {
 				return nil, errors.New("nothing written")
 			}
@@ -92,7 +121,10 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		log.Printf("chat: sent %q to %s", text, req.Target)
-		return map[string]any{"text": text, "since": since.UnixMilli()}, nil
+		if shown == "" {
+			shown = text
+		}
+		return map[string]any{"text": text, "shown": shown, "since": since.UnixMilli()}, nil
 
 	case "app.chat.reply":
 		var req struct {
@@ -101,6 +133,7 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			Since  int64  `json:"since"` // unix ms, from chat.send
 			Wait   int    `json:"wait"`  // seconds to wait for news (long poll)
 			Have   string `json:"have"`  // reply text the app already shows
+			Asked  string `json:"asked"` // the question the app already shows, if any
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
@@ -115,11 +148,49 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if r.State == "done" || r.Text != req.Have || !time.Now().Before(end) {
-				return r, nil
+			asked := ""
+			if r.Question != nil {
+				asked = r.Question.Text
+			}
+			if r.State == "done" || r.Text != req.Have || asked != req.Asked || !time.Now().Before(end) {
+				out := map[string]any{"state": r.State, "text": r.Text, "pictures": []picture{}}
+				if r.Question != nil {
+					out["question"] = r.Question
+				}
+				if r.State == "done" {
+					out["pictures"] = picturesFor(r.Text, r.Files, r.Cwd)
+				}
+				return out, nil
 			}
 			time.Sleep(700 * time.Millisecond)
 		}
+
+	case "app.chat.answer":
+		var req struct {
+			Target   string `json:"target"`
+			N        int    `json:"n"`
+			Question string `json:"question"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := checkTarget(req.Target); err != nil {
+			return nil, err
+		}
+		if err := tabs.Answer(req.Target, req.N, req.Question); err != nil {
+			return nil, err
+		}
+		log.Printf("chat: answered %d to %q in %s", req.N, req.Question, req.Target)
+		return map[string]any{}, nil
+
+	case "app.chat.image":
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return pictures.get(req.ID)
 	}
 	return nil, fmt.Errorf("unknown app call %q", kind)
 }

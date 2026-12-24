@@ -38,8 +38,11 @@ type Tab struct {
 
 // Reply is what a Claude session has answered to one prompt.
 type Reply struct {
-	State string `json:"state"` // "working" (agent still busy), "done", or "unknown"
-	Text  string `json:"text"`  // the assistant's reply text so far / final (concatenated text blocks after our prompt)
+	State    string    `json:"state"`              // "working" (agent still busy), "done", or "unknown"
+	Text     string    `json:"text"`               // the assistant's reply text so far / final (concatenated text blocks after our prompt)
+	Files    []string  `json:"-"`                  // files the agent wrote or edited in the turn (absolute, as logged)
+	Question *Question `json:"question,omitempty"` // state "asking": the menu the tab shows
+	Cwd      string    `json:"-"`                  // the pane's working directory, for paths in Text
 }
 
 // Reply states.
@@ -47,6 +50,7 @@ const (
 	StateWorking = "working"
 	StateDone    = "done"
 	StateUnknown = "unknown"
+	StateAsking  = "asking" // the agent waits on a numbered menu (a permission prompt)
 )
 
 // Overridable for tests.
@@ -376,14 +380,24 @@ func LatestReply(target, sent string, since time.Time) (Reply, error) {
 				busy = busyNo
 			}
 		}
+		var q *Question
 		if scr, err := capture(p.ID); err == nil {
+			if mq, ok := parseMenu(scr); ok {
+				q = &mq
+			}
 			if busyShowing(scr) {
 				busy = busyYes
 			} else if busy == busyUnknown {
 				busy = busyNo
 			}
 		}
-		return Reply{State: t.state(busy), Text: t.text()}, nil
+		st := t.state(busy)
+		if q != nil && st != StateDone {
+			st = StateAsking
+		} else {
+			q = nil
+		}
+		return Reply{State: st, Text: t.text(), Files: t.files, Cwd: p.Cwd, Question: q}, nil
 	}
 	return Reply{State: StateUnknown}, nil
 }

@@ -20,9 +20,11 @@ import (
 )
 
 var appCalls = map[string]time.Duration{
-	"chat.tabs":  20 * time.Second,
-	"chat.send":  150 * time.Second, // handwriting -> text can take a while
-	"chat.reply": 60 * time.Second,  // long poll
+	"chat.tabs":   20 * time.Second,
+	"chat.send":   150 * time.Second, // handwriting -> text can take a while
+	"chat.reply":  90 * time.Second,  // long poll, and converting the reply's pictures
+	"chat.image":  30 * time.Second,
+	"chat.answer": 20 * time.Second,
 }
 
 var (

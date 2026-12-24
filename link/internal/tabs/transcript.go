@@ -51,8 +51,22 @@ type entry struct {
 }
 
 type block struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`  // tool_use
+	Input json.RawMessage `json:"input"` // tool_use
+}
+
+// writtenFile is the file a Write/Edit tool_use block writes, or "".
+func (b *block) writtenFile() string {
+	if b.Type != "tool_use" || (b.Name != "Write" && b.Name != "Edit" && b.Name != "MultiEdit") {
+		return ""
+	}
+	var in struct {
+		FilePath string `json:"file_path"`
+	}
+	json.Unmarshal(b.Input, &in)
+	return in.FilePath
 }
 
 func (e *entry) blocks() []block {
@@ -92,8 +106,9 @@ func (e *entry) promptText() string {
 // turn is what followed our prompt in a transcript.
 type turn struct {
 	texts   []string
-	ended   bool // turn_duration, an interrupt, or the next prompt
-	endText bool // the last assistant entry was end_turn and ended in text
+	files   []string // files the agent wrote or edited in this turn, in order
+	ended   bool     // turn_duration, an interrupt, or the next prompt
+	endText bool     // the last assistant entry was end_turn and ended in text
 }
 
 type busyState int
@@ -178,6 +193,9 @@ func parseTurn(r io.Reader, sent string, cutoff time.Time) (turn, bool) {
 			for _, b := range bs {
 				if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
 					t.texts = append(t.texts, b.Text)
+				}
+				if f := b.writtenFile(); f != "" {
+					t.files = append(t.files, f)
 				}
 			}
 			if len(bs) > 0 {

@@ -54,9 +54,22 @@ use `lib/ink/PenInput.qml`, which keeps the grab. AppLoad 0.6 swaps `DisplayMeth
 `apps/chat`: write on the tablet, tap Send; the PC reads the handwriting (`claude -p` with the image,
 using this PC's Claude Code login), types the text into the chosen Claude Code tmux tab, and shows that
 session's reply at the top of the screen. The QML calls the link agent on `http://127.0.0.1:8896`
-(`chat.tabs`, `chat.send`, `chat.reply`, loopback only), which forwards them over the encrypted link to
+(`chat.tabs`, `chat.send`, `chat.reply`, `chat.image`, `chat.answer`, loopback only), which forwards them over the encrypted link to
 the bridge (`link/cmd/rmlink-bridge/chat.go`, `link/internal/tabs`). Only existing Claude tabs can be
 written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
+
+- **Long replies** show a page at a time (◀ ▶). The tab chosen last is chosen again if it is still
+  open under the same name (`~/.local/share/remarkabit/chat.ini` on the tablet).
+- **Pictures in replies**: image files the agent wrote or edited during the turn, or named in its
+  reply (Markdown image or a path), are converted on the PC to greyscale PNG and shown full screen.
+  The tablet asks for them by id only (`chat.image`); only regular image files of at most 25 MB under
+  the home directory or `/tmp`, outside hidden directories, qualify (`link/cmd/rmlink-bridge/images.go`).
+- **Mode: Draw** sends the strokes as a drawing instead of handwriting: saved as JSON points, SVG and
+  PNG in `~/.cache/remarkabit/chat/drawings/`, and the agent is told where (the groundwork for drawing
+  diagrams together, `diagram.go`). It can answer with an SVG or PNG, which shows as a picture.
+- **Questions**: when the tab stops on a numbered menu (a permission prompt), pen chat shows the
+  question and its choices; tapping one answers it (`chat.answer`), only if the tab still asks exactly
+  that question.
 
 ## What is installed on the tablet
 - Vellum package manager (`/home/root/.vellum`) with xovi 0.3.3, AppLoad 0.6.0,
