@@ -11,7 +11,10 @@ Close button or drag from the top centre of the screen down to the middle.
 ## Layout
 - `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
 - `scripts/`: `build-app.sh`, `deploy.sh`, `rm-host.sh` (USB first, then the link), `rm-reinstall.sh`, `link-provision.sh`.
-- `tools/preview.py`: headless preview at 1404x1872, fails on QML warnings, `--solve` traces the maze.
+- `lib/ink/`: shared pen input and low-latency ink for every app (packed into each app as `import "ink"`).
+- `tools/preview.py`: headless preview at AppLoad's app size (1620x2160), fails on QML warnings; `--solve`, `--bump`, `--free` drive the maze.
+- `tools/rmprobe/` (runs on the tablet) and `tools/rmdrive.py`: injected pen and touch, screen capture from
+  xochitl's frame buffer, opening apps, `make ink-test`.
 - `device/systemd/`: units installed on the tablet. `host/systemd/`: the mini-PC's bridge and tunnel user services.
 - `link/`: the Cloudflare link (Go): `rmlink-bridge` (PC), `rmlink-agent` (tablet), `rmctl` (CLI).
 
@@ -19,11 +22,31 @@ Close button or drag from the top centre of the screen down to the middle.
 ```
 make tools                  # once: Qt rcc and preview libraries into .tools/ (no sudo)
 make preview APP=maze       # build/maze-preview.png; ARGS="--solve" to trace the solution
-make deploy APP=maze        # build and copy to the tablet, then tap AppLoad's refresh button
+make deploy APP=maze        # build, copy, restart the UI, open the app and check its build id (USB)
+make ink-test               # on-device pen/ink test with injected strokes; leaves the maze open
+make shot                   # the tablet's screen to build/screen.png
 make restart | make logs    # restart the reMarkable UI with xovi, or follow its log
 RM_VIA=link make deploy     # force the Cloudflare link
 make rotate-key             # new shared key, pushed over the link
 ```
+
+Every build gets an id (`build/<app>/build-id`); the app logs `[remarkabit] build <app> <id>` and shows
+it small in a corner while `debug` is on. AppLoad caches an app's QML until xochitl restarts (or
+until all apps are closed and Reload is tapped), so deploy restarts xochitl. It first checks that the
+pen and touchscreen are idle (`RM_FORCE=1` skips that), and never restarts xochitl more than twice in
+10 minutes: systemd allows 4 starts in 10 minutes, and the next failure runs `remarkable-fail`, which
+reboots the tablet (and right after an OS update would fall back to the other partition).
+
+Notes for apps: the pen reaches AppLoad apps as mouse events (fingers as synthesized mouse events);
+use `lib/ink/PenInput.qml`, which keeps the grab. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
+
+## Pen chat
+`apps/chat`: write on the tablet, tap Send; the PC reads the handwriting (`claude -p` with the image,
+using this PC's Claude Code login), types the text into the chosen Claude Code tmux tab, and shows that
+session's reply at the top of the screen. The QML calls the link agent on `http://127.0.0.1:8896`
+(`chat.tabs`, `chat.send`, `chat.reply`, loopback only), which forwards them over the encrypted link to
+the bridge (`link/cmd/rmlink-bridge/chat.go`, `link/internal/tabs`). Only existing Claude tabs can be
+written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
 
 ## What is installed on the tablet
 - Vellum package manager (`/home/root/.vellum`) with xovi 0.3.3, AppLoad 0.6.0,
@@ -47,6 +70,7 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
   reorder or replay messages. A valid header alone cannot take over the connection: the client must
   send a sealed hello first.
 - Commands are a fixed set: ping, status, deploy (safe tar extraction), restart, logs, set_key. There is no remote shell.
+  The tablet can call the bridge only with `app.chat.*` (pen chat).
 - Rotation: `make rotate-key` makes a new key, sends it over the encrypted link, waits for the tablet to
   reconnect with it, then deletes the old key. No USB needed. `scripts/link-provision.sh` (USB) re-pushes the key and agent.
 - Services on the PC: `systemctl --user status remarkabit-bridge remarkabit-cloudflared`.

@@ -15,11 +15,22 @@ sleep 0.5
 mkdir -p "$HOME/agent" "$apps"
 cp "$HOME"/.config/remarkabit/keys/*.key "$HOME/agent/link.key"
 echo "{\"url\":\"ws://127.0.0.1:$port/ws\"}" > "$HOME/agent/link.json"
-"$bin/rmlink-agent" -config "$HOME/agent" -apps "$apps" >"$HOME/agent.log" 2>&1 &
+"$bin/rmlink-agent" -config "$HOME/agent" -apps "$apps" -app-api 127.0.0.1:18896 >"$HOME/agent.log" 2>&1 &
 for i in $(seq 50); do "$bin/rmctl" status | grep -q '"connected": true' && break; sleep 0.1; done
 "$bin/rmctl" status | grep -q '"connected": true' && pass "agent connects and authenticates" || fail "agent did not connect"
 
 "$bin/rmctl" ping | grep -q "pong" && pass "ping round trip" || fail ping
+
+# App API (pen chat): tablet app -> agent (HTTP on loopback) -> link -> bridge. Read-only
+# against this PC's tmux; never types into a real tab.
+api=http://127.0.0.1:18896
+r=$(curl -s -X POST -d '{}' $api/chat.tabs)
+echo "$r" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and isinstance(r["data"]["tabs"], list)' \
+  && pass "app API: chat.tabs through the link ($(echo "$r" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["tabs"]))') Claude tabs)" || fail "chat.tabs: $r"
+r=$(curl -s -X POST -d '{"target":"nosuch:99","text":"hi"}' $api/chat.send)
+echo "$r" | grep -q '"ok":false' && echo "$r" | grep -q 'no Claude tab' && pass "app API: unknown tab refused" || fail "chat.send bad target: $r"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' $api/deploy)
+[[ $code == 404 ]] && pass "app API: only chat calls allowed" || fail "app API allowed deploy ($code)"
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:$port/ws)
 [[ $code == 401 ]] && pass "no credentials -> 401" || fail "no credentials -> $code"

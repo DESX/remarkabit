@@ -30,6 +30,7 @@ const agentVersion = "1"
 var (
 	confDir  = flag.String("config", "/home/root/.config/remarkabit", "config directory (link.json, link.key)")
 	appsRoot = flag.String("apps", "/home/root/xovi/exthome/appload", "AppLoad application directory")
+	appAddr  = flag.String("app-api", "127.0.0.1:8896", "local HTTP API for apps on the tablet (empty: off)")
 	once     = flag.Bool("once", false, "connect, send hello, wait for one ping round, exit (for testing)")
 )
 
@@ -279,10 +280,15 @@ func session(ctx context.Context) error {
 	}
 	defer c.Close()
 	log.Printf("connected to %s with key %s", cfg.URL, k.ID())
+	setLink(c)
+	defer setLink(nil)
 	for {
 		m, err := c.Recv()
 		if err != nil {
 			return err
+		}
+		if calls.Deliver(m) {
+			continue // a reply to an app call
 		}
 		if err := handle(c, m); err != nil {
 			if _, ok := err.(errRekey); ok {
@@ -301,6 +307,9 @@ func session(ctx context.Context) error {
 func main() {
 	flag.Parse()
 	log.SetFlags(0)
+	if *appAddr != "" && !*once {
+		go serveApps(*appAddr)
+	}
 	backoff := time.Second
 	for {
 		start := time.Now()

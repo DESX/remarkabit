@@ -1,0 +1,2 @@
+{"type":"user","isSidechain":false,"uuid":"u1","timestamp":"2026-01-01T12:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"<pasted_content id=\"1\">\nlist   the\nfiles\n</pasted_content>"}]}}
+{"type":"assistant","isSidechain":false,"uuid":"a1","timestamp":"2026-01-01T12:00:01.000Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"think"}]}}

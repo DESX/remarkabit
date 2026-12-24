@@ -1,0 +1,231 @@
+package main
+
+// Pen chat: the tablet's chat app sends handwriting (strokes); the bridge turns
+// it into text with Claude (claude -p, using this PC's Claude Code login),
+// types it into the chosen tmux tab, and reads that session's reply.
+//
+//	app.chat.tabs  {}                                  -> {tabs: [Tab]}
+//	app.chat.send  {target, strokes: [[x,y,x,y,...]]}  -> {text, since}
+//	app.chat.reply {target, sent, since, wait}         -> {state, text}
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"log"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"remarkabit/link/internal/tabs"
+	"remarkabit/link/internal/wire"
+)
+
+var chatDir = func() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cache", "remarkabit", "chat")
+}()
+
+func (b *bridge) handleApp(c *wire.Conn, m wire.Msg) {
+	reply := wire.Msg{Type: m.Type, ID: m.ID, OK: true}
+	data, err := b.appCall(m.Type, m.Data)
+	if err != nil {
+		reply.OK, reply.Error = false, err.Error()
+		log.Printf("%s: %v", m.Type, err)
+	} else {
+		reply.Data, _ = json.Marshal(data)
+	}
+	if err := c.Send(reply); err != nil {
+		log.Printf("%s: reply: %v", m.Type, err)
+	}
+}
+
+func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
+	switch kind {
+	case "app.chat.tabs":
+		all, err := tabs.List()
+		if err != nil {
+			return nil, err
+		}
+		out := []tabs.Tab{}
+		for _, t := range all {
+			if t.Claude {
+				out = append(out, t)
+			}
+		}
+		return map[string]any{"tabs": out}, nil
+
+	case "app.chat.send":
+		var req struct {
+			Target  string      `json:"target"`
+			Strokes [][]float64 `json:"strokes"`
+			Text    string      `json:"text"` // already text (tests, or a typed fallback)
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := checkTarget(req.Target); err != nil {
+			return nil, err
+		}
+		text := strings.TrimSpace(req.Text)
+		if text == "" {
+			if len(req.Strokes) == 0 {
+				return nil, errors.New("nothing written")
+			}
+			var err error
+			if text, err = transcribe(req.Strokes); err != nil {
+				return nil, err
+			}
+		}
+		if text == "" {
+			return nil, errors.New("could not read the writing")
+		}
+		since, err := tabs.Send(req.Target, text)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("chat: sent %q to %s", text, req.Target)
+		return map[string]any{"text": text, "since": since.UnixMilli()}, nil
+
+	case "app.chat.reply":
+		var req struct {
+			Target string `json:"target"`
+			Sent   string `json:"sent"`
+			Since  int64  `json:"since"` // unix ms, from chat.send
+			Wait   int    `json:"wait"`  // seconds to wait for news (long poll)
+			Have   string `json:"have"`  // reply text the app already shows
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := checkTarget(req.Target); err != nil {
+			return nil, err
+		}
+		wait := time.Duration(min(max(req.Wait, 0), 40)) * time.Second
+		end := time.Now().Add(wait)
+		for {
+			r, err := tabs.LatestReply(req.Target, req.Sent, time.UnixMilli(req.Since))
+			if err != nil {
+				return nil, err
+			}
+			if r.State == "done" || r.Text != req.Have || !time.Now().Before(end) {
+				return r, nil
+			}
+			time.Sleep(700 * time.Millisecond)
+		}
+	}
+	return nil, fmt.Errorf("unknown app call %q", kind)
+}
+
+// Only Claude Code tabs that exist right now can be written to.
+func checkTarget(target string) error {
+	all, err := tabs.List()
+	if err != nil {
+		return err
+	}
+	for _, t := range all {
+		if t.Target == target && t.Claude {
+			return nil
+		}
+	}
+	return fmt.Errorf("no Claude tab %q", target)
+}
+
+// render draws the strokes as black lines on white, cropped to the writing
+// with a margin and scaled to at most 1600 px wide.
+func render(strokes [][]float64) image.Image {
+	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	for _, s := range strokes {
+		for i := 0; i+1 < len(s); i += 2 {
+			minX, maxX = math.Min(minX, s[i]), math.Max(maxX, s[i])
+			minY, maxY = math.Min(minY, s[i+1]), math.Max(maxY, s[i+1])
+		}
+	}
+	const margin = 40.0
+	scale := 1.0
+	if w := maxX - minX + 2*margin; w > 1600 {
+		scale = 1600 / w
+	}
+	W := int((maxX-minX+2*margin)*scale) + 1
+	H := int((maxY-minY+2*margin)*scale) + 1
+	img := image.NewGray(image.Rect(0, 0, W, H))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	r := math.Max(2, 3.5*scale)
+	dot := func(cx, cy float64) {
+		for y := int(cy - r); y <= int(cy+r); y++ {
+			for x := int(cx - r); x <= int(cx+r); x++ {
+				if (float64(x)-cx)*(float64(x)-cx)+(float64(y)-cy)*(float64(y)-cy) <= r*r {
+					img.SetGray(x, y, color.Gray{0})
+				}
+			}
+		}
+	}
+	tr := func(x, y float64) (float64, float64) { return (x - minX + margin) * scale, (y - minY + margin) * scale }
+	for _, s := range strokes {
+		for i := 0; i+1 < len(s); i += 2 {
+			x1, y1 := tr(s[i], s[i+1])
+			x0, y0 := x1, y1
+			if i >= 2 {
+				x0, y0 = tr(s[i-2], s[i-1])
+			}
+			n := int(math.Hypot(x1-x0, y1-y0)/(r/2)) + 1
+			for k := 0; k <= n; k++ {
+				f := float64(k) / float64(n)
+				dot(x0+(x1-x0)*f, y0+(y1-y0)*f)
+			}
+		}
+	}
+	return img
+}
+
+// The bridge runs as a systemd user service, whose PATH may not include ~/.local/bin.
+func claudeBin() string {
+	if p, err := exec.LookPath("claude"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "bin", "claude")
+}
+
+const transcribePrompt = `The image file %s shows handwriting written with a pen on a tablet: a short message meant for a coding assistant. Transcribe it exactly. Keep the writer's words, spelling of names and punctuation; join the lines into normal sentences. If a word is unclear, give your best reading. Reply with only the transcribed text, nothing else.`
+
+func transcribe(strokes [][]float64) (string, error) {
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(chatDir, time.Now().Format("20060102-150405.000")+".png")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if err := png.Encode(f, render(strokes)); err != nil {
+		f.Close()
+		return "", err
+	}
+	f.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, claudeBin(), "-p", "--model", "sonnet", "--allowedTools", "Read",
+		"--", fmt.Sprintf(transcribePrompt, path))
+	cmd.Dir = chatDir
+	out, err := cmd.Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return "", fmt.Errorf("transcription failed: %v: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return "", fmt.Errorf("transcription failed: %v", err)
+	}
+	text := strings.TrimSpace(string(out))
+	log.Printf("chat: %s -> %q", filepath.Base(path), text)
+	return text, nil
+}

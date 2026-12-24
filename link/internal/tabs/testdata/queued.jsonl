@@ -1,0 +1,7 @@
+{"type":"user","isSidechain":false,"uuid":"u0","timestamp":"2026-01-01T11:59:00.000Z","message":{"role":"user","content":"long task"}}
+{"type":"assistant","isSidechain":false,"uuid":"a0","timestamp":"2026-01-01T11:59:01.000Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Working on the long task."}]}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-01T12:00:00.000Z","content":"also say pong"}
+{"type":"attachment","isSidechain":false,"uuid":"x1","timestamp":"2026-01-01T12:00:00.100Z"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-01-01T12:00:01.000Z","content":"also say pong"}
+{"type":"assistant","isSidechain":false,"uuid":"a1","timestamp":"2026-01-01T12:00:02.000Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done, and pong."}]}}
+{"type":"system","subtype":"turn_duration","isSidechain":false,"uuid":"s1","timestamp":"2026-01-01T12:00:02.100Z","durationMs":62000}

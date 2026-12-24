@@ -32,6 +32,7 @@ Item {
     property var _pts: []
     property var _segs: []
     property var _done: []              // finished strokes: arrays of items
+    property var _donePts: []           // finished strokes: their points
 
     Component {
         id: segComponent
@@ -91,17 +92,24 @@ Item {
     function end() {
         if (count === 0) return;
         _done.push(_segs);
+        _donePts.push(_pts);
         _segs = []; _pts = [];
         count = 0; length = 0; strokeCount = _done.length;
     }
 
     function points() { return _pts.map(p => Qt.point(p.x, p.y)); }
 
+    // All strokes kept so far (finished and current), each as [x0, y0, x1, y1, ...].
+    function strokes() {
+        const all = _donePts.concat(_pts.length ? [_pts] : []);
+        return all.map(st => { const a = []; for (const p of st) a.push(Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10); return a; });
+    }
+
     function clear() {
         cleanRefresh();
         for (const s of _segs) s.destroy();
         for (const st of _done) for (const s of st) s.destroy();
-        _segs = []; _pts = []; _done = [];
+        _segs = []; _pts = []; _done = []; _donePts = [];
         count = 0; length = 0; strokeCount = 0;
     }
 

@@ -113,6 +113,10 @@ func (b *bridge) handleWS(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 		if ch != nil {
 			ch <- m
+			continue
+		}
+		if strings.HasPrefix(m.Type, "app.") {
+			go b.handleApp(c, m)
 		}
 	}
 	c.Close()
