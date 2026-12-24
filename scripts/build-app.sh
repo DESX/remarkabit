@@ -24,7 +24,7 @@ qrc=$out/application.qrc
   echo "  <file alias=\"ui/BuildInfo.js\">$out/BuildInfo.js</file>"
   (cd "$src" && find ui -type f | sort | while read -r f; do echo "  <file alias=\"$f\">$src/$f</file>"; done)
   # Shared components: lib/<name>/* is packed as ui/<name>/*, so an app imports it with: import "ink"
-  (cd "$root/lib" && find . -type f -name '*.qml' -o -type f -name qmldir | sed 's|^\./||' | sort | while read -r f; do echo "  <file alias=\"ui/$f\">$root/lib/$f</file>"; done)
+  (cd "$root/lib" && find . -type f \( -name '*.qml' -o -name '*.js' -o -name qmldir \) | sed 's|^\./||' | sort | while read -r f; do echo "  <file alias=\"ui/$f\">$root/lib/$f</file>"; done)
   echo '</qresource></RCC>'
 } > "$qrc"
 (cd "$src" && "$rcc" --binary --format-version 3 -o "$out/resources.rcc" "$qrc")

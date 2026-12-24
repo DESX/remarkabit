@@ -73,6 +73,10 @@ func main() {
 		panic(err)
 	}
 	ax, ay, ap := absRange(f, absX), absRange(f, absY), absRange(f, absPressure)
+	if len(os.Args) > 1 && os.Args[1] == "latency" {
+		latencyMain(f, ax, ay, ap, os.Args[2:])
+		return
+	}
 	if len(os.Args) < 2 || os.Args[1] == "info" {
 		fmt.Printf("x %+v\ny %+v\npressure %+v\n", ax, ay, ap)
 		return
@@ -120,7 +124,12 @@ func main() {
 	for i := 1; i < len(pts); i++ {
 		a, b := pts[i-1], pts[i]
 		dx, dy := float64(b[0]-a[0]), float64(b[1]-a[1])
-		n := int((abs(dx)+abs(dy))/50) + 1
+		// RMPROBE_STEP: digitizer units per event (default 50, about 3 screen px); larger = faster writing
+		step := 50.0
+		if v, err := strconv.ParseFloat(os.Getenv("RMPROBE_STEP"), 64); err == nil && v > 0 {
+			step = v
+		}
+		n := int((abs(dx)+abs(dy))/step) + 1
 		for k := 1; k <= n; k++ {
 			emit(f, evAbs, absX, a[0]+int32(dx*float64(k)/float64(n)))
 			emit(f, evAbs, absY, a[1]+int32(dy*float64(k)/float64(n)))

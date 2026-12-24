@@ -12,11 +12,21 @@ Close button or drag from the top centre of the screen down to the middle.
 - `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
 - `scripts/`: `build-app.sh`, `deploy.sh`, `rm-host.sh` (USB first, then the link), `rm-reinstall.sh`, `link-provision.sh`.
 - `lib/ink/`: shared pen input and low-latency ink for every app (packed into each app as `import "ink"`).
-- `tools/preview.py`: headless preview at AppLoad's app size (1620x2160), fails on QML warnings; `--solve`, `--bump`, `--free` drive the maze.
+- `tools/preview.py`: headless preview at AppLoad's app size (1620x2160), fails on QML warnings; `--solve`, `--bump`, `--free` drive the maze
+  (see its docstring for `--fail-at`, `--sign`, `--records`, `--data` and the other maze v3 options).
 - `tools/rmprobe/` (runs on the tablet) and `tools/rmdrive.py`: injected pen and touch, screen capture from
   xochitl's frame buffer, opening apps, `make ink-test`.
 - `device/systemd/`: units installed on the tablet. `host/systemd/`: the mini-PC's bridge and tunnel user services.
 - `link/`: the Cloudflare link (Go): `rmlink-bridge` (PC), `rmlink-agent` (tablet), `rmctl` (CLI).
+
+## Maze
+Draw from the circle to the star. A bump erases the last stretch of the line; that stretch stays
+as a faint dotted trail with a cross at the wall. Mazes are numbered: maze N of a size is always
+the same maze (`apps/maze/ui/MazeGen.js`, seeded; never change its hash or generator). The clock
+starts when the pen touches the circle. Finished mazes go into Records (times played, best time,
+the best time's name written by hand); tap a row to see every time and play that maze again.
+Records live on the tablet in `/home/root/.local/share/remarkabit/maze-records.ini` (one JSON
+value); delete that file to reset them.
 
 ## Commands
 ```
