@@ -236,7 +236,7 @@ Rectangle {
             font.pixelSize: 44
             font.bold: true
         }
-        TapArea { anchors.fill: parent; pen: penInput; debug: root.debug; onTapped: btn.tapped() }
+        TapArea { anchors.fill: parent; debug: root.debug; onTapped: btn.tapped() }
     }
 
     Row {

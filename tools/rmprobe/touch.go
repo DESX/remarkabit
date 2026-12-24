@@ -63,15 +63,40 @@ func touchMain(args []string) {
 		down(num(1), num(2))
 		time.Sleep(80 * time.Millisecond)
 		up()
-	case "palm": // palm X Y MS: a touch held at X,Y for MS milliseconds, wobbling a little
+	case "palm": // palm X Y MS [N]: N contacts (default 1) held near X,Y for MS ms, wobbling a little
 		x0, y0, ms := num(1), num(2), num(3)
-		down(x0, y0)
+		n := 1
+		if len(args) > 4 {
+			n = int(num(4))
+		}
+		offs := [][2]float64{{0, 0}, {70, 25}, {130, 70}, {40, 110}, {160, 140}}
+		for c := 0; c < n && c < len(offs); c++ {
+			emit(f, evAbs, absMtSlot, int32(c))
+			emit(f, evAbs, absMtTrackingID, trackingID+int32(c))
+			tx, ty := m(x0+offs[c][0], y0+offs[c][1])
+			emit(f, evAbs, absMtPosX, tx)
+			emit(f, evAbs, absMtPosY, ty)
+			emit(f, evAbs, absMtPressure, 80)
+			emit(f, evAbs, absMtTouchMajor, 20)
+		}
+		syn(f)
 		end := time.Now().Add(time.Duration(ms) * time.Millisecond)
 		for k := 0; time.Now().Before(end); k++ {
 			time.Sleep(20 * time.Millisecond)
-			movep(x0+float64(k%5)*4, y0+float64(k%3)*4)
+			for c := 0; c < n && c < len(offs); c++ {
+				emit(f, evAbs, absMtSlot, int32(c))
+				tx, ty := m(x0+offs[c][0]+float64((k+c)%5)*4, y0+offs[c][1]+float64((k+2*c)%3)*4)
+				emit(f, evAbs, absMtPosX, tx)
+				emit(f, evAbs, absMtPosY, ty)
+			}
+			syn(f)
 		}
-		up()
+		for c := 0; c < n && c < len(offs); c++ {
+			emit(f, evAbs, absMtSlot, int32(c))
+			emit(f, evAbs, absMtTrackingID, -1)
+		}
+		syn(f)
+		trackingID += int32(n)
 	case "swipe":
 		x0, y0, x1, y1 := num(1), num(2), num(3), num(4)
 		down(x0, y0)

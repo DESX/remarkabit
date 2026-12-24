@@ -526,6 +526,122 @@ def ink_test():
     return 0 if rep.ok else 1
 
 
+# ---- palm test (pen chat open) ---------------------------------------------------
+def cursive_hello(x0, y0, h=110):
+    """One joined-up stroke of 'hello', screen px, baseline at y0."""
+    import math
+    pts = []
+    def arc(cx, cy, rx, ry, a0, a1, n=24):
+        for k in range(n + 1):
+            a = a0 + (a1 - a0) * k / n
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+    x = x0
+    pts.append((x, y0))
+    # h: tall loop up and down, then the hump
+    arc(x + 25, y0 - h * 0.55, 22, h * 0.55, math.pi * 0.5, -math.pi * 1.5)
+    pts.append((x + 10, y0)); arc(x + 40, y0 - 30, 28, 30, math.pi, 2 * math.pi); pts.append((x + 70, y0))
+    x += 80
+    # e
+    pts.append((x + 45, y0 - 30)); arc(x + 25, y0 - 30, 22, 26, 0, -2 * math.pi * 0.8); pts.append((x + 55, y0))
+    x += 60
+    for _ in range(2):  # l l
+        arc(x + 18, y0 - h * 0.55, 16, h * 0.55, math.pi * 0.5, -math.pi * 1.5); pts.append((x + 40, y0)); x += 45
+    # o
+    arc(x + 25, y0 - 28, 24, 28, math.pi, 3 * math.pi); pts.append((x + 60, y0 - 50))
+    return pts
+
+
+PALM_OFFS = [(0, 0), (70, 25), (130, 70)]      # rmprobe's palm contacts, relative to its origin
+
+
+def gaps_in(img, pts):
+    miss = [not dark(img, *p, r=2) for p in pts]
+    gaps, run = [], 0
+    for m in miss + [False]:
+        if m:
+            run += 1
+        elif run:
+            gaps.append(run)
+            run = 0
+    return len(pts) - sum(miss), gaps
+
+
+def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260)):
+    """Write 'hello' in pen chat's pad, with an optional resting palm
+    palm=(x, y, contacts, start_s, hold_s) and finger taps [(at_s, x, y)].
+    Checks: no gaps in the word, no ink left at the palm or the taps."""
+    pen([(251, 1785), (252, 1785)])            # Clear, tapped with the pen
+    time.sleep(1.8)
+    word = cursive_hello(*word_at)
+    t0 = tablet_now()
+    env = f"RMPROBE_STEP={step} " if step else ""
+    jobs = [f"(sleep 0.5; {env}{PROBE} screen " + " ".join(f"{x:.1f} {y:.1f}" for x, y in word) + ") &"]
+    if palm:
+        px, py, n, start, hold = palm
+        jobs.append(f"(sleep {start}; {PROBE} touch palm {px:.0f} {py:.0f} {int(hold * 1000)} {n}) &")
+    for at, x, y in taps:
+        jobs.append(f"(sleep {at}; {PROBE} touch tap {x:.0f} {y:.0f}) &")
+    before = grab()
+    sh(" ".join(jobs) + " wait")
+    time.sleep(1.2)                             # retractions settle, clean refresh done
+    after = grab()
+    pts = sample(word, 3)
+    inked, gaps = gaps_in(after, pts)
+    rep.check(f"{name}: no gaps in the word", not gaps,
+              f"{inked}/{len(pts)} points inked, {len(gaps)} gaps" + (f", longest {max(gaps) * 3} px" if gaps else ""))
+    spots = []
+    if palm:
+        px, py, n = palm[0], palm[1], palm[2]
+        for ox, oy in PALM_OFFS[:n]:
+            spots += [(px + ox + dx, py + oy + dy) for dx in range(-6, 26, 3) for dy in range(-6, 16, 3)]
+    for _, x, y in taps:
+        if y < 1700:                            # on the pad (a button changes look by itself)
+            spots += [(x + dx, y + dy) for dx in range(-8, 9, 3) for dy in range(-8, 9, 3)]
+    if spots:
+        stray = sum(dark(after, *q, r=0) and not dark(before, *q, r=0) for q in spots)
+        rep.check(f"{name}: no palm or finger ink left", stray == 0, f"{stray} new dark samples")
+    why = [re.sub(r"\x1b\[[0-9;]*m", "", l).split("[remarkabit] ", 1)[-1].split(" (qrc")[0]
+           for l in journal(t0) if "pen up" in l or "pen retract" in l or "tap src" in l or "touch " in l]
+    for w in why:
+        print("      " + w)
+    after.save(os.path.join(REPO, "build", f"palm-{re.sub('[^a-z]+', '-', name.lower())}.png"))
+
+
+def latency(rep, label, palm=None):
+    pen([(251, 1785), (252, 1785)])
+    time.sleep(1.8)
+    jobs = ""
+    if palm:
+        jobs = f"({PROBE} touch palm {palm[0]} {palm[1]} 3500 3) & sleep 0.3; "
+    out = sh(jobs + f"{PROBE} latency 250 1550 25; wait")
+    line = out.strip().splitlines()[-1]
+    rep.check(f"pen latency, {label}", "median" in line, line)
+    return line
+
+
+def palm_suite():
+    """Pen chat must be open with a tab chosen or not (the pad works either way)."""
+    install_probe()
+    rep = Report()
+    word = cursive_hello(220, 1260)
+    right = max(x for x, _ in word)
+    # The palm's nearest contact rests 60 px (5 mm) below-right of the word's
+    # end: closer than a real hand can be (its contact patch alone is wider).
+    beside = (right + 20, 1300)
+    with AwakeHold():
+        palm_scenario(rep, "word, palm resting (1 contact)", palm=(*beside, 1, 0, 4.5))
+        palm_scenario(rep, "word, palm resting (3 contacts)", palm=(*beside, 3, 0, 4.5))
+        palm_scenario(rep, "palm landing mid-word", palm=(*beside, 3, 1.3, 3.0))
+        palm_scenario(rep, "palm landing before the pen", palm=(*beside, 3, 0.0, 4.5))
+        palm_scenario(rep, "finger taps while writing (pad and Clear)",
+                      taps=[(0.9, 1150, 1500), (1.5, 251, 1785), (2.0, 1000, 1150)])
+        palm_scenario(rep, "fast writing, palm resting", palm=(*beside, 3, 0, 3.0), step=300)
+        latency(rep, "no palm")
+        latency(rep, "palm resting", palm=(900, 1450))
+    print("palm suite: " + ("PASS" if rep.ok else "FAIL") + " (injected pen and touch)")
+    return rep.ok
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -537,6 +653,8 @@ def main():
         print(f"running {sys.argv[2]} build {bid}")
     elif cmd == "shot":
         grab().save(sys.argv[2])
+    elif cmd == "palm-test":
+        sys.exit(0 if palm_suite() else 1)
     elif cmd == "ink-test":
         sys.exit(ink_test())
     else:
