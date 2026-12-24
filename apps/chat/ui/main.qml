@@ -30,6 +30,7 @@ Rectangle {
     property string replyText: ""
     property string youWrote: ""
     property int gen: 0                 // bumps on every send, so stale polls stop
+    property int page: 0                // the reply page shown
 
     function call(name, body, done) {
         const x = new XMLHttpRequest();
@@ -51,8 +52,15 @@ Rectangle {
             if (!r.ok) { status = "Can't reach the PC: " + r.error; return; }
             tabs = r.data.tabs || [];
             if (tabs.length === 0) { status = "No Claude tabs are open on the PC."; return; }
-            // No default: a message should never land in a tab nobody chose.
+            // No default: a message should never land in a tab nobody chose. The
+            // tab chosen last time counts as chosen if it is still open under the
+            // same name (tmux reuses window ids).
             if (target && !tabs.some(t => t.target === target)) { target = ""; targetName = ""; }
+            if (!target && store.item) {
+                const last = store.item.get("target"), name = store.item.get("name");
+                const t = tabs.find(t => t.target === last && t.name === name);
+                if (t) { target = t.target; targetName = t.name; }
+            }
             if (!busy && !waiting)
                 status = target ? "Write below, then tap Send." : "Choose a tab at the top, then write below.";
         });
@@ -62,6 +70,7 @@ Rectangle {
         target = t.target;
         targetName = t.name;
         picker.visible = false;
+        if (store.item) { store.item.set("target", t.target); store.item.set("name", t.name); }
         if (!busy && !waiting) status = "Write below, then tap Send.";
     }
 
@@ -89,7 +98,11 @@ Rectangle {
         call("chat.reply", { target: tgt, sent: sent, since: since, wait: 25, have: have }, function (r) {
             if (myGen !== gen) return;
             if (!r.ok) { status = "Lost the reply: " + r.error; waiting = false; return; }
-            if (r.data.text && r.data.text !== have) replyText = plain(r.data.text);
+            if (r.data.text && r.data.text !== have) {
+                const first = replyText === "" || have === "";
+                replyText = plain(r.data.text);
+                if (first) page = 0;            // a new reply opens at its first page
+            }
             if (r.data.state === "done") {
                 waiting = false;
                 status = "Reply from " + targetName + ". Write again below.";
@@ -170,18 +183,56 @@ Rectangle {
             maximumLineCount: 2
             wrapMode: Text.WordWrap
         }
-        Text {
-            anchors.fill: parent
-            anchors.margins: 30
-            anchors.topMargin: you.visible ? you.height + 40 : 30
-            text: root.replyText !== "" ? root.replyText
-                  : "Replies from your agent appear here.\n\nPick a tab at the top, write your message below, then tap Send."
-            color: root.replyText !== "" ? "black" : "#707070"
-            wrapMode: Text.WordWrap
-            font.pixelSize: 40
-            fontSizeMode: Text.Fit
-            minimumPixelSize: 22
-            elide: Text.ElideRight
+        // The reply, a page at a time: e-ink turns pages better than it scrolls.
+        Item {
+            id: pageView
+            x: 30
+            y: you.visible ? you.y + you.height + 20 : 30
+            width: parent.width - 60
+            height: parent.height - y - 90 - 16 - 10    // the page buttons' row is kept free
+            clip: true
+            readonly property real lineH: 54
+            readonly property real pageH: Math.max(lineH, Math.floor(height / lineH) * lineH)
+            readonly property int pages: Math.max(1, Math.ceil(replyBody.contentHeight / pageH - 0.001))
+            Text {
+                id: replyBody
+                width: parent.width
+                y: -Math.min(root.page, pageView.pages - 1) * pageView.pageH
+                text: root.replyText !== "" ? root.replyText
+                      : "Replies from your agent appear here.\n\nPick a tab at the top, write your message below, then tap Send."
+                color: root.replyText !== "" ? "black" : "#707070"
+                wrapMode: Text.WordWrap
+                font.pixelSize: 40
+                lineHeightMode: Text.FixedHeight
+                lineHeight: pageView.lineH
+            }
+        }
+        Row {
+            id: pager
+            visible: pageView.pages > 1
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.margins: 16
+            spacing: 20
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Page " + (Math.min(root.page, pageView.pages - 1) + 1) + " of " + pageView.pages
+                font.pixelSize: 32
+            }
+            BigButton {
+                objectName: "pagePrev"
+                width: 150; height: 90
+                label: "◀"
+                enabledLook: root.page > 0
+                onTapped: root.page = Math.max(0, root.page - 1)
+            }
+            BigButton {
+                objectName: "pageNext"
+                width: 150; height: 90
+                label: "▶"
+                enabledLook: root.page < pageView.pages - 1
+                onTapped: root.page = Math.min(pageView.pages - 1, root.page + 1)
+            }
         }
     }
 
@@ -219,6 +270,7 @@ Rectangle {
             id: penInput
             anchors.fill: parent
             debug: root.debug
+            nearMs: 1000                // finger taps on buttons work 1 s after the pen lifts
             onDown: (x, y) => ink.begin(x, y)
             onMove: (x, y) => ink.add(x, y)
             onUp: ink.end()
@@ -271,6 +323,8 @@ Rectangle {
         }
     }
 
+
+    Loader { id: store; source: "Store.qml" }
 
     Text {
         visible: root.debug

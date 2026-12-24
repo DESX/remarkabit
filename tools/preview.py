@@ -101,6 +101,8 @@ def main():
     ap.add_argument("--row", type=int, default=-1)
     ap.add_argument("--data", default="")
     ap.add_argument("--before", action="append", default=[], help="tap the item with this objectName first")
+    ap.add_argument("--set", action="append", default=[], metavar="PROP=TEXT",
+                    help="set a root property (text) first, e.g. pen chat's replyText; TEXT @file reads a file")
     args = ap.parse_args()
     # Never let the app's settings land in this PC's real ~/.local/share or ~/.config.
     data = args.data or tempfile.mkdtemp(prefix="remarkabit-preview-")
@@ -219,6 +221,12 @@ def main():
         pump(app, 200)
         return len(path)
 
+    for kv in args.set:
+        k, v = kv.split("=", 1)
+        if v.startswith("@"):
+            v = open(v[1:]).read()
+        root.setProperty(k, v)
+        pump(app, 100)
     for name in args.before:
         tap_item(name)
 
