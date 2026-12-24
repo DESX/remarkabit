@@ -15,7 +15,7 @@ import (
 func latencyMain(f *os.File, ax, ay, ap absInfo, args []string) {
 	num := func(i int) float64 { v, _ := strconv.ParseFloat(args[i], 64); return v }
 	x0, y0, n := num(0), num(1), int(num(2))
-	pid, start, _, err := fbRegion()
+	pid, base, err := screenAddr()
 	if err != nil {
 		panic(err)
 	}
@@ -24,10 +24,9 @@ func latencyMain(f *os.File, ax, ay, ap absInfo, args []string) {
 		panic(err)
 	}
 	defer mem.Close()
-	base := int64(start) + 2629640
 	px := func(x, y int) bool {
 		var b [4]byte
-		mem.ReadAt(b[:], base+int64((y*1404+x)*4))
+		mem.ReadAt(b[:], int64(base)+int64((y*1404+x)*4))
 		return (int(b[0])+int(b[1])+int(b[2]))/3 < 110
 	}
 	to := func(x, y float64) (int32, int32) {
