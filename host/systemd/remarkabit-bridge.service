@@ -1,0 +1,12 @@
+# remarkabit: link bridge on 127.0.0.1:8895 (origin of the remarkabit tunnel).
+[Unit]
+Description=remarkabit link bridge
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/opt/remarkabit/rmlink-bridge
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

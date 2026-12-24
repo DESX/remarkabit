@@ -1,0 +1,13 @@
+# remarkabit: Cloudflare Tunnel "remarkabit" -> rmlink.ldlas.net/ws -> 127.0.0.1:8895.
+# Separate from the ldlas/yak tunnels; outbound only, no router ports.
+[Unit]
+Description=remarkabit Cloudflare Tunnel
+After=network-online.target remarkabit-bridge.service
+
+[Service]
+ExecStart=%h/.local/opt/remarkabit/cloudflared --no-autoupdate --metrics 127.0.0.1:7698 --config %h/.config/remarkabit/cloudflared.yml tunnel run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+# remarkabit: start xovi (AppLoad etc.) at boot, but only on the OS version it
+# was tested on. On any other version the tablet boots stock; run
+# scripts/rm-reinstall.sh after checking xovi supports the new version.
+[Unit]
+Description=Start xovi on a tested OS version (remarkabit)
+After=xochitl.service home.mount
+Requires=home.mount
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'grep -qx "REMARKABLE_RELEASE_VERSION=3.29.1.0" /usr/share/remarkable/update.conf || { echo "untested OS, staying stock"; exit 0; }; sleep 5; exec /home/root/xovi/start'
+
+[Install]
+WantedBy=multi-user.target

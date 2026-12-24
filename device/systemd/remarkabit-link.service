@@ -1,0 +1,15 @@
+# remarkabit: keep the tablet connected to the mini-PC's bridge through
+# Cloudflare (wss://rmlink.ldlas.net/ws), on whatever network it is on.
+[Unit]
+Description=remarkabit link agent
+Wants=network-online.target
+After=network-online.target home.mount
+Requires=home.mount
+
+[Service]
+ExecStart=/home/root/remarkabit/rmlink-agent
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

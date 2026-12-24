@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Run the repo's Python (PySide6 venv) with the headless Qt libraries.
+root=$(cd "$(dirname "$0")/.." && pwd)
+export LD_LIBRARY_PATH=$root/.tools/sysroot/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-offscreen}
+exec "$root/.tools/venv/bin/python" -I "$@"

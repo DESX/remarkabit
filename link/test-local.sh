@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# End-to-end test of bridge + agent + rmctl on this machine, no tablet or
+# Cloudflare involved. Uses a throwaway HOME; touches nothing else.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(mktemp -d); export HOME=$(mktemp -d); apps=$HOME/apps; port=18895
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$HOME" "$bin"' EXIT
+(cd "$here" && go build -o "$bin/" ./cmd/rmlink-bridge ./cmd/rmctl ./cmd/rmlink-agent)
+pass() { echo "PASS $*"; }
+fail() { echo "FAIL $*"; exit 1; }
+
+"$bin/rmctl" keygen >/dev/null
+"$bin/rmlink-bridge" -listen 127.0.0.1:$port >"$HOME/bridge.log" 2>&1 &
+sleep 0.5
+mkdir -p "$HOME/agent" "$apps"
+cp "$HOME"/.config/remarkabit/keys/*.key "$HOME/agent/link.key"
+echo "{\"url\":\"ws://127.0.0.1:$port/ws\"}" > "$HOME/agent/link.json"
+"$bin/rmlink-agent" -config "$HOME/agent" -apps "$apps" >"$HOME/agent.log" 2>&1 &
+for i in $(seq 50); do "$bin/rmctl" status | grep -q '"connected": true' && break; sleep 0.1; done
+"$bin/rmctl" status | grep -q '"connected": true' && pass "agent connects and authenticates" || fail "agent did not connect"
+
+"$bin/rmctl" ping | grep -q "pong" && pass "ping round trip" || fail ping
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:$port/ws)
+[[ $code == 401 ]] && pass "no credentials -> 401" || fail "no credentials -> $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(printf '0%.0s' {1..64})" -H "X-Rmlink-Nonce: $(printf 'a%.0s' {1..64})" -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:$port/ws)
+[[ $code == 401 ]] && pass "wrong token -> 401" || fail "wrong token -> $code"
+"$bin/rmctl" status | grep -q '"connected": true' && pass "real agent still connected after bad attempts" || fail "agent displaced"
+
+mkdir -p "$HOME/app/ui"; echo '{"id":"t","name":"T","entry":"/ui/main.qml"}' > "$HOME/app/manifest.json"; echo 'x' > "$HOME/app/ui/main.qml"
+"$bin/rmctl" deploy "$HOME/app" testapp >/dev/null
+[[ -f $apps/testapp/ui/main.qml && -f $apps/testapp/manifest.json ]] && pass "deploy writes the bundle" || fail deploy
+echo y > "$HOME/app/ui/main.qml"; "$bin/rmctl" deploy "$HOME/app" testapp >/dev/null
+[[ $(cat "$apps/testapp/ui/main.qml") == y && -z $(ls -A "$apps" | grep '^\.') ]] && pass "redeploy replaces it, no leftovers" || fail redeploy
+if "$bin/rmctl" deploy "$HOME/app" ../evil 2>/dev/null; then fail "accepted bad app name"; else pass "bad app name refused"; fi
+
+old_token=$(python3 -c "
+import hmac,hashlib,sys; k=bytes.fromhex(open(sys.argv[1]).read().strip())
+print(hmac.new(k,b'remarkabit/v1/auth',hashlib.sha256).hexdigest())" "$HOME/agent/link.key")
+old_id=$(ls "$HOME"/.config/remarkabit/keys/ | sed 's/.key//')
+out=$("$bin/rmctl" rotate)
+new_id=$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["new_key"])')
+[[ $new_id != "$old_id" && $(ls "$HOME"/.config/remarkabit/keys/) == "$new_id.key" ]] && pass "rotate: new key $new_id, old $old_id deleted" || fail "rotate: $out"
+"$bin/rmctl" status | grep -q "\"key\": \"$new_id\"" && pass "agent reconnected with the new key" || fail "agent not on new key"
+"$bin/rmctl" ping | grep -q pong && pass "ping after rotate" || fail "ping after rotate"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $old_token" -H "X-Rmlink-Nonce: $(printf 'a%.0s' {1..64})" -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:$port/ws)
+[[ $code == 401 ]] && pass "old token rejected after rotation" || fail "old token -> $code"
+
+# A connection with a valid token but no valid sealed hello must not displace the agent.
+python3 - "$port" "$("$bin/rmctl" status >/dev/null; python3 -c "
+import hmac,hashlib,sys; k=bytes.fromhex(open(sys.argv[1]).read().strip())
+print(hmac.new(k,b'remarkabit/v1/auth',hashlib.sha256).hexdigest())" "$HOME/agent/link.key")" <<'EOF'
+import base64, os, socket, sys, time
+port, tok = int(sys.argv[1]), sys.argv[2]
+s = socket.create_connection(("127.0.0.1", port))
+key = base64.b64encode(os.urandom(16)).decode()
+s.sendall((f"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {tok}\r\n"
+           f"X-Rmlink-Nonce: {'ab'*32}\r\n\r\n").encode())
+time.sleep(0.3); s.recv(4096)
+# send a masked binary frame of garbage
+payload = os.urandom(40); mask = os.urandom(4)
+s.sendall(bytes([0x82, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+time.sleep(0.5); s.close()
+EOF
+"$bin/rmctl" status | grep -q '"connected": true' && "$bin/rmctl" ping | grep -q pong && pass "token-only impostor (no key) cannot take over" || fail "impostor displaced agent"
+echo "all local link tests passed"

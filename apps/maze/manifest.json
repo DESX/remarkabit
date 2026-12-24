@@ -1,0 +1,9 @@
+{
+    "id": "remarkabit-maze",
+    "name": "Maze",
+    "entry": "/ui/main.qml",
+    "loadsBackend": false,
+    "supportsScaling": false,
+    "canHaveMultipleFrontends": false,
+    "aspectRatio": "original"
+}
