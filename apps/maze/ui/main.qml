@@ -236,7 +236,7 @@ Rectangle {
             font.pixelSize: 44
             font.bold: true
         }
-        MouseArea { anchors.fill: parent; onClicked: btn.tapped() }
+        TapArea { anchors.fill: parent; pen: penInput; debug: root.debug; onTapped: btn.tapped() }
     }
 
     Row {
@@ -422,6 +422,7 @@ Rectangle {
             }
         }
     }
+
 
     Text {
         visible: root.debug

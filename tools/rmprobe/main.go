@@ -77,6 +77,10 @@ func main() {
 		fmt.Printf("x %+v\ny %+v\npressure %+v\n", ax, ay, ap)
 		return
 	}
+	hover := os.Args[1] == "hover" // pen in proximity, never touching
+	if hover {
+		os.Args[1] = "screen"
+	}
 	var pts [][2]int32
 	for i := 2; i+1 < len(os.Args); i += 2 {
 		x, _ := strconv.ParseFloat(os.Args[i], 64)
@@ -97,6 +101,18 @@ func main() {
 	emit(f, evAbs, absDistance, 10)
 	syn(f)
 	time.Sleep(30 * time.Millisecond)
+	if hover {
+		for _, p := range pts {
+			emit(f, evAbs, absX, p[0])
+			emit(f, evAbs, absY, p[1])
+			emit(f, evAbs, absDistance, 20)
+			syn(f)
+			time.Sleep(10 * time.Millisecond)
+		}
+		emit(f, evKey, btnToolPen, 0)
+		syn(f)
+		return
+	}
 	emit(f, evAbs, absPressure, press)
 	emit(f, evAbs, absDistance, 0)
 	emit(f, evKey, btnTouch, 1)

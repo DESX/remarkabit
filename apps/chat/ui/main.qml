@@ -132,7 +132,7 @@ Rectangle {
             font.pixelSize: 44
             font.bold: true
         }
-        MouseArea { anchors.fill: parent; onClicked: btn.tapped() }
+        TapArea { anchors.fill: parent; pen: penInput; debug: root.debug; onTapped: btn.tapped() }
     }
 
     Row {
@@ -216,6 +216,7 @@ Rectangle {
             minStep: 2
         }
         PenInput {
+            id: penInput
             anchors.fill: parent
             debug: root.debug
             onDown: (x, y) => ink.begin(x, y)
@@ -269,6 +270,7 @@ Rectangle {
             Text { visible: root.tabs.length === 0; text: "No Claude tabs found."; font.pixelSize: 40 }
         }
     }
+
 
     Text {
         visible: root.debug

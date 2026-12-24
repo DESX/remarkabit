@@ -63,6 +63,15 @@ func touchMain(args []string) {
 		down(num(1), num(2))
 		time.Sleep(80 * time.Millisecond)
 		up()
+	case "palm": // palm X Y MS: a touch held at X,Y for MS milliseconds, wobbling a little
+		x0, y0, ms := num(1), num(2), num(3)
+		down(x0, y0)
+		end := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		for k := 0; time.Now().Before(end); k++ {
+			time.Sleep(20 * time.Millisecond)
+			movep(x0+float64(k%5)*4, y0+float64(k%3)*4)
+		}
+		up()
 	case "swipe":
 		x0, y0, x1, y1 := num(1), num(2), num(3), num(4)
 		down(x0, y0)
