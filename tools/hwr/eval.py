@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Word errors of small handwriting recognizers on public pen strokes. Runs on the PC, never on private ink.
 
-  eval.py --home DIR [--n 400] [--set brush|iam] [--models brush3,small,tiny,accuscan,onlinehtr] [--width 0.05]
+  eval.py --home DIR [--n 400] [--set brush|iam|brushpages|iampages] [--models brush3,small,tiny,accuscan,onlinehtr] [--width 0.05]
 
 DIR holds what docs/on-device-reading.md says to download (weights and data are not in this repo: their licences differ).
 CER = character edits / characters; WER = word edits / words; case and punctuation count. Greedy CTC, no language model.
@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 ap = argparse.ArgumentParser()
 ap.add_argument("--home", required=True)
 ap.add_argument("--n", type=int, default=400)
-ap.add_argument("--set", default="brush")
+ap.add_argument("--set", default="brush", choices=["brush", "iam", "brushpages", "iampages"])
 ap.add_argument("--models", default="brush3,small,tiny,accuscan,onlinehtr")
 ap.add_argument("--width", type=float, default=0.05, help="pen width as a share of the line's height")
 ap.add_argument("--maxw", type=int, default=1600, help="PP-OCR input width limit, px at 48 px height")
@@ -50,6 +50,18 @@ def iam():  # 13 IAM-OnDB lines, as offsets (dx, dy up, pen lifts after this poi
         text = bytes(np.load(f"{a.home}/dl/iam/style-{i}-chars.npy", allow_pickle=False)).decode()
         xy = np.cumsum(d[:, :2], 0) * [1, -1]
         yield text, [s for s in np.split(xy, np.flatnonzero(d[:, 2] > 0.5) + 1) if len(s)]
+
+
+def pages(lines, per=4, pitch=130):
+    """Lines stacked as on pen chat's pad (ruled every 130 px): capitals about 70 px high, a little uneven."""
+    rnd = random.Random(2)
+    for i in range(0, len(lines) - per + 1, per):
+        text, page = [], []
+        for j, (t, strokes) in enumerate(lines[i:i + per]):
+            p = np.concatenate(strokes); lo, k = p.min(0), min(85 / np.ptp(p[:, 1]), 1450 / np.ptp(p[:, 0]))
+            page += [(s - lo) * k + [30 + rnd.uniform(0, 40), pitch * j + 25 + rnd.uniform(-8, 8)] for s in strokes]
+            text.append(t)
+        yield " ".join(text), page
 
 
 def draw(strokes, height, pad=0.08):
@@ -227,7 +239,8 @@ def claude(data):
 MAKE = {"accuscan-ncnn": ncnn_accuscan, "rmread": lambda: program(a.cmd, "text"), "inkcommons": inkcommons, "claude": lambda: claude(data),
         "brush3": lambda: ppocr("brush3"), "small": lambda: ppocr("ppocr6small"), "tiny": lambda: ppocr("ppocr6tiny"),
         "accuscan": accuscan, "onlinehtr": onlinehtr}
-data = list(brush(a.n) if a.set == "brush" else iam())
+data = list(iam() if a.set.startswith("iam") else brush(a.n))
+if a.set.endswith("pages"): data = list(pages(data))
 print(f"{a.set}: {len(data)} lines, {sum(len(t.split()) for t, _ in data)} words")
 for name in a.models.split(","):
     t0 = time.time(); read = MAKE[name](); ce = we = le = c = w = exact = 0
