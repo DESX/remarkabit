@@ -1,23 +1,30 @@
-// PenInput: pen drawing input for remarkabit apps, with palm rejection.
-// See lib/ink/README.md for the API and how it decides what is pen and palm.
+// PenInput: pen drawing input for remarkabit apps.
+// See lib/ink/README.md for the API and how it works.
 //
-// What xochitl delivers to an AppLoad app (measured on the rM2, OS 3.29.1):
-//  - The pen arrives as ordinary mouse events from the "core pointer" device
-//    (source MouseEventNotSynthesized, no pressure). A passive PointHandler only
-//    ever sees the press, so this is a MouseArea that keeps the grab.
-//  - A finger or palm arrives twice: as touch contacts from the touchscreen
-//    (pt_mt), and as core-pointer mouse moves to a contact's position, which look
-//    exactly like the pen's moves (same source; the buttons field is unreliable).
+// The rule (from the person writing, 2026-12-25): once a pen stroke has begun,
+// every sample of it is kept: nothing is dropped, cut or retracted, and a hand
+// on the screen never changes a stroke. Rejection may only ever act right at
+// the palm's own contacts, away from the writing; when in doubt, keep the ink.
 //
-// The palm model: every live touch contact is tracked (position, size, when it
-// landed). The palm region is a padded box around each contact, kept a moment
-// after it lifts. A pointer sample inside the region is a palm echo and never
-// makes ink; every other sample is the pen and is drawn at once (no delay, no
-// continuity guessing). Contacts can be reported a little after their first
-// echo, so each sample is kept for `reviseMs`; when a contact lands or moves,
-// samples drawn inside its region since it (nearly) landed are retracted from
-// every InkLayer and the line is rejoined. A pen sample is never inside a
-// contact's region in practice: the nib cannot be under the hand.
+// How: on the tablet the pen comes straight from the digitizer (/dev/input/
+// event1), streamed by the link agent over a loopback WebSocket (PenStream).
+// The digitizer reports only the pen, so a stroke is simply tip down to tip
+// up, and touch takes no part in it. That matters because xochitl hands the
+// pen to apps as mouse events and a palm moves, presses and releases the same
+// mouse: Qt then cancels or restarts the pen's stroke (the user's try on
+// 2026-12-25: "pen up (canceled)", "new press before the release", "grab lost
+// while down"). In stream mode the mouse events this MouseArea gets are used
+// for nothing but evidence; the area still takes them, so nothing under the
+// drawing area sees them.
+//
+// A stroke from the stream belongs to the PenInput the pen came down on: the
+// point is inside it, it is visible, and no other item (a dialog, a card) is on
+// top there.
+//
+// Without the stream (the desktop preview, an agent too old to stream, or a
+// stream that stays silent while the pen draws) the mouse is used, under the
+// same rule: no retraction; during a stroke only a sample inside a touch
+// contact's region and away from the line is left out.
 import QtQuick
 import "PenState.js" as PenState
 
@@ -26,51 +33,137 @@ MouseArea {
     signal down(real x, real y)
     signal move(real x, real y)
     signal up()
-    signal retracted(int samples, int points)
+    signal retracted(int samples, int points)   // no longer emitted: nothing is retracted
 
     property bool acceptTouch: false    // desktop preview: every mouse event is the pen
     property bool debug: false
-    readonly property bool penIsDown: pressed
+    readonly property bool penIsDown: _down
     property int moves: 0
     property int rejected: 0
+    property bool penNear: false
+    property int nearMs: 1500           // how long after the pen was seen it still counts as near
 
+    // Touch contacts (only for buttons, TapArea, and the mouse fallback).
     property real regionPad: 36         // px added around each contact's own size
     property real minContact: 24        // px: contact size when the touchscreen reports none
     property int lingerMs: 300          // a lifted contact's region stays this long
-    property int reviseMs: 1000         // how long drawn samples can still be retracted
-    property int landSlackMs: 150       // samples this long before a contact was seen can be its echo
-    property int nearMs: 1500           // how long after the pen was seen it still counts as near
-    property bool penNear: false
+    property real keepPx: 80            // mouse fallback: a sample this close to the line is always kept
+
+    property bool testStream: false     // tests: samples come from _streamSample() calls
+    readonly property bool streaming: testStream || !acceptTouch && streamLoader.item !== null && streamLoader.item.live && !_streamSilent
 
     preventStealing: true
     acceptedButtons: Qt.LeftButton
-    hoverEnabled: true                  // pen hover (proximity) moves the core pointer too
+    hoverEnabled: true
 
-    property bool _down: false          // the pen is down (our own state; see onReleased)
-    property int _sid: 0
-    property var _history: []           // drawn samples {id, x, y, t}
+    property bool _down: false
     property var _why: ({})
+    property real _lastX: 0
+    property real _lastY: 0
+    property real _lastT: 0
 
-    // A finger touching down while the pen draws can take the mouse grab away
-    // from this MouseArea without any release or cancel (seen on the rM2). The
-    // pen's moves then still arrive, ungrabbed, with the button held; when they
-    // stop for liftMs the pen has lifted (it sends ~500 moves a second).
-    property int liftMs: 120
-    onPressedChanged: if (!pressed && _down) { if (debug) console.log("[remarkabit] pen grab lost while down"); liftTimer.restart(); }
-    Timer { id: liftTimer; interval: pen.liftMs; onTriggered: if (pen._down && !pen.pressed) pen._finish("lifted (no release)") }
-    function _finish(how) {
-        _down = false;
-        liftTimer.stop();
-        if (debug) console.log("[remarkabit] pen up (" + how + ") after " + moves + " moves, " + rejected + " rejected " + JSON.stringify(_why));
-        pen.up();
-    }
     Component.onCompleted: PenState.add(pen)
     Component.onDestruction: PenState.remove(pen)
 
-    // Touch contacts. This takes every touch on the drawing area, so Qt makes
-    // no mouse events from them (a finger's release would otherwise end the
-    // pen's stroke) and reports each contact with its size. Mouse (the pen)
-    // passes through to the MouseArea.
+    // ---- the stream -------------------------------------------------------------
+    Loader {
+        id: streamLoader
+        // Not in the headless desktop preview (no digitizer, no QtWebSockets).
+        active: !pen.acceptTouch && Qt.platform.pluginName !== "offscreen"
+        source: "PenStream.qml"
+    }
+    Connections {
+        target: streamLoader.item
+        ignoreUnknownSignals: true
+        function onSample(t, x, y, p, flags) { pen._streamSample(t, x, y, p, flags); }
+        function onLiveChanged() {
+            if (!streamLoader.item.live && pen._sDown) pen._streamUp("stream closed");
+            if (pen.debug) console.log("[remarkabit] pen stream " + (streamLoader.item.live ? "live" : "down"));
+        }
+    }
+
+    property bool _sTip: false          // the digitizer says the tip is down
+    property bool _sDown: false         // ...and the stroke is this PenInput's
+    property int _sSamples: 0           // samples of the current stroke from the digitizer
+    property int _sMouse: 0             // Qt mouse moves seen during it (evidence only)
+    property bool _streamSilent: false  // the pen drew by mouse while the stream said nothing
+
+    function _streamSample(t, sx, sy, p, flags) {
+        const tip = (flags & 1) !== 0;
+        if (flags & 2) _seen();
+        if (tip && !_sTip) {            // tip down
+            _sTip = true;
+            _streamSilent = false;
+            silentTimer.stop();
+            if (_down && !_sDown) _finish("a new stroke from the digitizer");
+            const q = pen.mapFromItem(null, sx, sy);
+            if (!_owns(sx, sy, q)) return;
+            _sDown = true;
+            _down = true;
+            _sSamples = 1;
+            _sMouse = 0;
+            moves = 0;
+            rejected = 0;
+            _seen();
+            if (debug) console.log("[remarkabit] pen down " + Math.round(q.x) + "," + Math.round(q.y) + " (digitizer)");
+            _deliver(true, q.x, q.y);
+            return;
+        }
+        if (!tip && _sTip) {            // tip up
+            _sTip = false;
+            if (_sDown) _streamUp("lifted");
+            return;
+        }
+        if (_sDown) {
+            const q = pen.mapFromItem(null, sx, sy);
+            _sSamples++;
+            moves++;
+            _deliver(false, q.x, q.y);
+        }
+    }
+
+    function _streamUp(how) {
+        _sDown = false;
+        _down = false;
+        if (debug) console.log("[remarkabit] pen up (" + how + ", digitizer): " + _sSamples +
+                               " samples from the digitizer, all inked; " + _sMouse + " Qt mouse moves meanwhile");
+        pen.up();
+    }
+
+    // The stroke is ours: it starts inside this area, which is visible, and no
+    // other item is on top at that point.
+    function _owns(sx, sy, q) {
+        if (!pen.visible || !pen.enabled || q.x < 0 || q.y < 0 || q.x > width || q.y > height) return false;
+        const win = pen.Window.window;
+        let it = win ? win.contentItem : null;
+        let deepest = null;
+        for (let n = 0; it && n < 64; n++) {
+            const p = it.mapFromItem(null, sx, sy);
+            const c = it.childAt(p.x, p.y);
+            if (!c) break;
+            deepest = c;
+            it = c;
+        }
+        // Inside this area, or inside the item it fills (the pad, with the ink
+        // layer drawn over it).
+        for (let a = deepest; a; a = a.parent)
+            if (a === pen || a === pen.parent) return true;
+        if (debug) console.log("[remarkabit] pen stroke at " + Math.round(q.x) + "," + Math.round(q.y) + " is not this area's: something is on top");
+        return deepest === null;
+    }
+
+    // A stream that is connected but silent while the pen clearly draws (by
+    // mouse) is not trusted: fall back to the mouse until it speaks again.
+    Timer {
+        id: silentTimer
+        interval: 300
+        onTriggered: if (!pen._sTip) { pen._streamSilent = true; console.log("[remarkabit] pen stream silent while the pen draws: using the mouse"); }
+    }
+
+    // ---- touch contacts ----------------------------------------------------------
+    // Takes every touch on the drawing area, so Qt makes no mouse events from
+    // them, and reports each contact with its size (for TapArea and the mouse
+    // fallback; touch never touches a stroke from the stream).
     MultiPointTouchArea {
         id: touchArea
         anchors.fill: parent
@@ -82,16 +175,8 @@ MouseArea {
         onCanceled: (tps) => { for (const tp of tps) pen._contact(tp, "cancel"); }
     }
 
-    // Contacts: id -> {x, y, r, t0, seen, live}. A lifted contact lingers for
-    // lingerMs; a canceled one (the system stops reporting touches) stays until
-    // no palm copy has landed in it for ghostMs and the pen is up.
     property var _contacts: ({})
-    property int ghostMs: 1500
-    property int ghostMaxMs: 8000       // a ghost never outlives this, however it is fed
-    property real contPx: 25            // a sample this close to the last pen sample (within contMs) is the pen
-    property int contMs: 60
     property int _ncontacts: 0
-
     function _contact(tp, what) {
         const now = Date.now();
         const a = tp.area, size = a ? Math.max(a.width, a.height) : 0;
@@ -100,82 +185,24 @@ MouseArea {
         if (!c) { c = { t0: now }; _contacts[tp.pointId] = c; }
         c.x = tp.x; c.y = tp.y; c.r = r; c.seen = now;
         c.live = what === "down" || what === "move";
-        c.ghost = what === "cancel";
-        if (what === "up") c.until = now + lingerMs;
+        c.until = c.live ? 0 : now + lingerMs;
         _ncontacts = Object.keys(_contacts).length;
         if (debug && what !== "move") console.log("[remarkabit] touch " + what + " " + tp.pointId + " at " +
                                                   Math.round(tp.x) + "," + Math.round(tp.y) + " size " + Math.round(size));
-        if (c.live) _retractNear(c);
     }
 
-    function _alive(c, now) {
-        if (c.live) return true;
-        if (c.ghost) return now - c.t0 < ghostMaxMs && (_down || now - c.seen < ghostMs);
-        return c.until >= now;
-    }
-
-    // The palm region: inside a live contact's box, a lingering one, or a ghost.
-    // follow: the sample was refused during a stroke, so it is a palm copy and a
-    // ghost it lands in may move toward it and stay alive. Hover, taps and pen
-    // samples never feed a ghost (or it could latch onto the pen and follow it).
-    function inPalmRegion(x, y, follow) {
+    // Inside a touch contact's padded box (or one that lifted a moment ago).
+    function inPalmRegion(x, y) {
         if (acceptTouch) return false;
         const now = Date.now();
         for (const k in _contacts) {
             const c = _contacts[k];
-            if (!_alive(c, now)) { delete _contacts[k]; continue; }
-            if (Math.abs(c.x - x) <= c.r && Math.abs(c.y - y) <= c.r) {
-                if (follow && !c.live) { c.seen = now; c.x += (x - c.x) * 0.3; c.y += (y - c.y) * 0.3; }  // follow the hand
-                return true;
-            }
+            if (!c.live && c.until < now) { delete _contacts[k]; continue; }
+            if (Math.abs(c.x - x) <= c.r && Math.abs(c.y - y) <= c.r) return true;
         }
         return false;
     }
-    function _isTouchEcho(x, y) { return inPalmRegion(x, y); }   // older name, used by TapArea
-
-    // A contact landed or moved: take back ink drawn inside its box since it landed.
-    function _retractNear(c) {
-        if (acceptTouch || _history.length === 0) return;
-        const now = Date.now(), from = Math.max(now - reviseMs, c.t0 - landSlackMs);
-        const ids = {};
-        let n = 0;
-        for (const s of _history)
-            if (s.t >= from && Math.abs(s.x - c.x) <= c.r && Math.abs(s.y - c.y) <= c.r) { ids[s.id] = true; n++; }
-        if (n) _retract(ids, n, "on a touch contact");
-    }
-
-    function _retract(ids, n, why) {
-        _history = _history.filter(s => !ids[s.id]);
-        const pts = PenState.retract(ids);
-        if (debug) console.log("[remarkabit] pen retract " + n + " samples (" + pts + " points): " + why);
-        pen.retracted(n, pts);
-    }
-
-    // Without touch reports (some arrive late, some never while the pen is down),
-    // a palm copy still shows: it lands far off the line and the next sample is
-    // back on it. The pen cannot do that: maxJump px and back within detourMax
-    // samples (~2 ms each) is far faster than any hand. Such a detour is retracted
-    // and its place becomes a ghost contact, so later copies there are refused.
-    property real maxJump: 120
-    property int detourMax: 3
-    function _checkDetour() {
-        const h = _history, n = h.length;
-        if (n < 3) return;
-        const last = h[n - 1];
-        for (let k = 1; k <= detourMax && n - 2 - k >= 0; k++) {
-            const anchor = h[n - 2 - k];
-            if (Math.abs(last.x - anchor.x) + Math.abs(last.y - anchor.y) > maxJump) continue;
-            const run = h.slice(n - 1 - k, n - 1);
-            if (!run.every(s => Math.abs(s.x - anchor.x) + Math.abs(s.y - anchor.y) > maxJump)) continue;
-            if (last.t - anchor.t > 60) continue;
-            const ids = {};
-            for (const s of run) ids[s.id] = true;
-            const e = run[0];
-            _contacts["echo" + e.id] = { x: e.x, y: e.y, r: minContact / 2 + regionPad, t0: e.t, seen: Date.now(), live: false, ghost: true };
-            _retract(ids, run.length, "a detour off the line and back");
-            return;
-        }
-    }
+    function _isTouchEcho(x, y) { return inPalmRegion(x, y); }   // used by TapArea
 
     function _seen() {
         penNear = true;
@@ -193,51 +220,65 @@ MouseArea {
         if (debug) console.log("[remarkabit] pen reject " + why + " at " + Math.round(x) + "," + Math.round(y));
     }
 
-    // Deliver one pen sample, tagged so the ink it makes can be retracted.
     function _deliver(isDown, x, y) {
-        const now = Date.now();
-        _sid = PenState.nextId();
-        if (_history.length > 0 && _history[0].t < now - reviseMs)
-            _history = _history.filter(s => s.t >= now - reviseMs);
-        _history.push({ id: _sid, x: x, y: y, t: now });
-        PenState.sampleId = _sid;
+        PenState.sampleId = PenState.nextId();
         if (isDown) pen.down(x, y); else pen.move(x, y);
         PenState.sampleId = 0;
-        if (!isDown && !acceptTouch) _checkDetour();
+        _lastX = x; _lastY = y; _lastT = Date.now();
+    }
+
+    function _finish(how) {
+        _down = false;
+        liftTimer.stop();
+        if (debug) console.log("[remarkabit] pen up (" + how + ", mouse) after " + moves + " moves, " + rejected + " left out " + JSON.stringify(_why));
+        pen.up();
+    }
+
+    // ---- the mouse (fallback, and evidence in stream mode) ------------------------
+    // A palm can take the mouse grab with no release; the pen's moves then still
+    // arrive ungrabbed with the button held, and a pause of liftMs means it lifted.
+    property int liftMs: 120
+    Timer { id: liftTimer; interval: pen.liftMs; onTriggered: if (pen._down && !pen.streaming && !pen.pressed) pen._finish("lifted (no release)") }
+
+    // Near recent writing (3 s): a press there is the pen, whatever touches.
+    function _nearWriting(x, y) {
+        return Date.now() - _lastT < 3000 && Math.abs(x - _lastX) <= 200 && Math.abs(y - _lastY) <= 200;
     }
 
     onPressed: (m) => {
-        const isPen = acceptTouch || (m.source === Qt.MouseEventNotSynthesized && !inPalmRegion(m.x, m.y));
+        if (streaming) {
+            if (m.source === Qt.MouseEventNotSynthesized && !_sTip) silentTimer.restart();
+            return;                     // the stream has (or will have) this stroke
+        }
+        const isPen = acceptTouch || (m.source === Qt.MouseEventNotSynthesized &&
+                                      (!inPalmRegion(m.x, m.y) || _nearWriting(m.x, m.y)));
         if (!isPen) { m.accepted = false; return; }
         if (_down) _finish("new press before the release");
-        moves = 0;
-        rejected = 0;
-        _why = {};
+        moves = 0; rejected = 0; _why = {};
         _down = true;
         _seen();
-        if (debug) console.log("[remarkabit] pen down " + Math.round(m.x) + "," + Math.round(m.y));
+        if (debug) console.log("[remarkabit] pen down " + Math.round(m.x) + "," + Math.round(m.y) + " (mouse)");
         _deliver(true, m.x, m.y);
     }
     onPositionChanged: (m) => {
+        if (streaming) {
+            if (_sDown && m.source === Qt.MouseEventNotSynthesized) _sMouse++;
+            return;
+        }
         if (!acceptTouch && m.source !== Qt.MouseEventNotSynthesized) {
             if (_down) _reject("synthesized", m.x, m.y);
             return;
         }
-        // Continuing the line is the pen: a palm copy lands where the hand is,
-        // away from the nib, never a few px on from the last pen sample.
-        const last = _history.length ? _history[_history.length - 1] : null;
-        const cont = _down && last && Date.now() - last.t <= contMs &&
-                     Math.abs(m.x - last.x) <= contPx && Math.abs(m.y - last.y) <= contPx;
-        if (!cont && inPalmRegion(m.x, m.y, _down)) {
-            if (_down) _reject("palm region", m.x, m.y);
-            return;
-        }
+        // During a stroke every sample is kept, except one inside a touch
+        // contact's region and away from the line (a palm copy at the palm).
+        const near = Math.abs(m.x - _lastX) <= keepPx && Math.abs(m.y - _lastY) <= keepPx;
+        if (_down && !near && inPalmRegion(m.x, m.y)) { _reject("at the palm, away from the line", m.x, m.y); return; }
+        if (!_down && inPalmRegion(m.x, m.y)) return;
         _seen();
         if (!pressed && !acceptTouch) {
-            // Not grabbed: hover, or the pen still drawing after a lost grab.
-            if (!(m.buttons & Qt.LeftButton)) return;     // hover: the pen is in proximity
+            if (!(m.buttons & Qt.LeftButton)) return;     // hover
             liftTimer.restart();
-            if (!_down) {                       // drawing again before the lift timer ran out
+            if (!_down) {
                 moves = 0; rejected = 0; _why = {}; _down = true;
                 _deliver(true, m.x, m.y);
                 return;
@@ -247,14 +288,11 @@ MouseArea {
         _deliver(false, m.x, m.y);
     }
     onReleased: (m) => {
-        if (!acceptTouch && m.source !== Qt.MouseEventNotSynthesized) {
-            // A finger's release, not the pen's: the pen is still down. (Should
-            // not happen now that touches are taken by touchArea; kept as a guard.)
-            _reject("synthesized release", m.x, m.y);
-            return;
-        }
+        if (streaming) return;
+        if (!acceptTouch && m.source !== Qt.MouseEventNotSynthesized) { _reject("synthesized release", m.x, m.y); return; }
         _seen();
         if (_down) _finish("released");
     }
-    onCanceled: if (_down) _finish("canceled")
+    onCanceled: if (!streaming && _down) _finish("canceled")
+    onPressedChanged: if (!streaming && !pressed && _down) { if (debug) console.log("[remarkabit] pen grab lost while down"); liftTimer.restart(); }
 }

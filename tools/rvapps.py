@@ -351,28 +351,48 @@ def test_diagram(data, api):
     check("diagram: following the diagram resumes after errors", len(calls("diagram.get", n0)) >= 1,
           b.prop("status"))
 
-    # A palm that lands before its touch report leaves nothing (rvpalm).
+    # The pen from the digitizer (stream): a palm landing, lifting, and its
+    # mouse presses and moves on the board never cut or add to the stroke.
     from PySide6.QtCore import QEvent
     n_before = len(shapes(b))
-    b.ev('tool = "pen"')
-    b.P.mouse(b.v, QEvent.MouseButtonPress, 600, 900)
-    for k in range(6):
-        b.P.mouse(b.v, QEvent.MouseMove, 600 + 4 * k, 900 + 3 * k)
-        b.pump(5)
-    b.pump(40)
-    b.ev("boardPen._contact({pointId: 1, x: 575, y: 740, area: {width: 80, height: 80}}, 'down')")
-    b.pump(30)
+    b.ev('tool = "pen"; boardPen.testStream = true')
+    def scene(x, y):
+        return [float(b.ev(f"boardPen.mapToItem(null, {x}, {y}).x")), float(b.ev(f"boardPen.mapToItem(null, {x}, {y}).y"))]
+    pts = [(300 + 3 * k, 600 + (25 if (k // 8) % 2 else 0) + k % 8 * 3) for k in range(240)]
+    sp = [scene(x, y) for x, y in pts]
+    palm = scene(900, 900)
+    for k, (x, y) in enumerate(sp):
+        b.ev(f"boardPen._streamSample({k}, {x}, {y}, 900, 3)")
+        if k % 30 == 5:
+            b.ev(f"boardPen._contact({{pointId: {k}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'down')")
+            b.P.mouse(b.v, QEvent.MouseButtonPress, palm[0], palm[1])
+        if k % 30 == 12:
+            b.P.mouse(b.v, QEvent.MouseMove, palm[0] + 5, palm[1])
+        if k % 30 == 20:
+            b.P.mouse(b.v, QEvent.MouseButtonRelease, palm[0] + 5, palm[1])
+            b.ev(f"boardPen._contact({{pointId: {k - 15}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'up')")
+        if k % 10 == 0:
+            b.pump(2)
+    mid_down = b.ev("boardPen.penIsDown")
+    b.ev(f"boardPen._streamSample(999, {sp[-1][0]}, {sp[-1][1]}, 0, 2)")
+    b.pump(1600)
+    check("stream: a palm landing and lifting during a stroke never ends it",
+          mid_down is True, f"down before the lift: {mid_down}")
+    check("stream: every digitizer sample of the stroke is kept",
+          b.ev("boardPen.moves") == len(sp) - 1, f"moves {b.ev('boardPen.moves')} of {len(sp) - 1}")
+    check("stream: one stroke, one item, nothing from the palm",
+          len(shapes(b)) == n_before + 1, f"items +{len(shapes(b)) - n_before}")
+    # A stroke starting where something else is on top is not the board's;
+    # a stroke starting outside the board is not either.
+    out = scene(-50, 300)
+    b.ev(f"boardPen._streamSample(2000, {out[0]}, {out[1]}, 900, 3)")
+    b.ev(f"boardPen._streamSample(2001, {out[0] + 30}, {out[1]}, 900, 3)")
+    b.ev(f"boardPen._streamSample(2002, {out[0] + 30}, {out[1]}, 0, 2)")
+    b.pump(1600)
+    check("stream: a stroke that starts off the board is not drawn on it", len(shapes(b)) == n_before + 1)
+    n_before = len(shapes(b))
+    b.ev("boardPen.testStream = false")
     ink = b.r.findChild(object, "ink")
-    check("ink: a stroke whose every point was palm is dropped at once (no first-point dot)",
-          ink.property("count") == 0 and ink.property("strokeCount") == 0, f"points {ink.property('count')}")
-    b.P.mouse(b.v, QEvent.MouseButtonRelease, 620, 915)
-    b.pump(30)
-    b.ev("boardPen._contact({pointId: 1, x: 575, y: 740, area: {width: 80, height: 80}}, 'up')")
-    b.pump(1500)
-    ink = b.r.findChild(object, "ink")
-    check("diagram: a palm before its touch report leaves no dot and no item",
-          ink.property("strokeCount") == 0 and ink.property("count") == 0 and len(shapes(b)) == n_before,
-          f"live {ink.property('strokeCount')} items {len(shapes(b)) - n_before}")
     # A tiny pen dot is not an item either.
     b.stroke((700, 700), (702, 701), n=1)
     b.pump(1500)

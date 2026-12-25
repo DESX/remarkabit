@@ -448,6 +448,7 @@ func main() {
 			go watchInput(w.path, w.dev, w.f, restarts.input)
 		}
 	}
+	startInk(*penDev, *touchDev)
 	backoff := time.Second
 	for {
 		start := time.Now()

@@ -252,7 +252,12 @@ def main():
     for st in args.stroke:
         stroke([tuple(float(c) for c in p.split(",")) for p in st.split()])
     if args.wait:
-        pump(app, args.wait)
+        # Block in Qt's event loop (not pump's busy loop), so CPU use while
+        # waiting is the app's own (tools/soak.py measures it).
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop()
+        QTimer.singleShot(args.wait, loop.quit)
+        loop.exec()
 
     for n in args.fail_at:
         trace(n, True)

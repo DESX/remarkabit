@@ -267,7 +267,7 @@ Rectangle {
     function penMove(x, y) {
         // After a cancel (the system took the pen) moves can still arrive, with
         // no pen-up to come that would erase free ink: ignore them.
-        if (!penInput.pressed) return;
+        if (!penInput.penIsDown) return;
         if (drawing) { pathTo(x, y); return; }
         // Free ink coming back to where the path carries on joins it again.
         if (canJoin(x, y, 0.8)) { startPath(x, y); return; }
