@@ -129,7 +129,10 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 				asked = q.Text
 			}
 			text, diag := diagramReply(req.Target, req.Sent, req.Since, r.State, r.Text)
-			if r.State == "done" || text != req.Have || asked != req.Asked || !time.Now().Before(end) {
+			// News: done, new text (empty text is never news: an app keeps
+			// showing the text it has, and answering at once would loop),
+			// a different question, or the wait is over.
+			if r.State == "done" || text != "" && text != req.Have || asked != req.Asked || !time.Now().Before(end) {
 				out := map[string]any{"state": r.State, "text": text, "pictures": []picture{}}
 				if q != nil {
 					out["question"] = q
