@@ -10,15 +10,18 @@ T=$PWD/gcc/bin/arm-none-linux-gnueabihf
 F="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -mtune=cortex-a7 -mfp16-format=ieee"
 cmake -S ncnn -B arm -DCMAKE_BUILD_TYPE=Release -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TESTS=OFF -DNCNN_VULKAN=OFF \
   -DNCNN_BUILD_BENCHMARK=ON -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l -DCMAKE_C_COMPILER=$T-gcc -DCMAKE_CXX_COMPILER=$T-g++ \
-  -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_EXE_LINKER_FLAGS=-static -DCMAKE_INSTALL_PREFIX="$PWD/arm-inst" >arm.log
+  -DOpenMP_gomp_LIBRARY="$($T-gcc -print-file-name=libgomp.a)"   -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_EXE_LINKER_FLAGS=-static -DCMAKE_INSTALL_PREFIX="$PWD/arm-inst" >arm.log
 cmake --build arm -j8 --target install >>arm.log 2>&1 || { grep -m5 -A3 ' error:' arm.log; tail -5 arm.log; exit 1; }
 $T-g++ $F -O3 -std=c++17 -static -fopenmp -Iarm-inst/include/ncnn "$src/rmread.cpp" arm-inst/lib/libncnn.a -o out/rmread
 $T-strip out/rmread; ls -la out/rmread
-# One thread, so other work on the machine matters little; the lowest of 4 runs. Read as ratios: qemu's times are not the tablet's.
-q="../qemu-arm-static -cpu cortex-a7"; b=arm/benchmark/benchncnn
-one() { timeout 100 $q $b 4 1 0 -1 0 param=$1 shape=[$2] 2>&1 | grep min | sed "s|^ *[^ ]*|$(basename $1) [$2]|"; }
-for r in 1 2; do
-  one ncnn/benchmark/squeezenet.param 227,227,3; for n in mobilenet mobilenet_v3 resnet18; do one ncnn/benchmark/$n.param 224,224,3; done
-  for w in 256 512 1024; do one ../models/acc.param $w,64,1; done
-  for w in 320 640 960; do one ../models/b3.ncnn.param $w,48,3; one ../models/tiny.ncnn.param $w,48,3; done
-done | tee out/bench.txt
+# Our networks next to ncnn's reference networks, whose times on an i.MX7 Dual are published (ncnn/benchmark/README.md).
+# Read only as ratios, in CPU seconds: an emulator's times are not the tablet's. One run each, without warming up.
+sed -e 's/g_warmup_loop_count = 8/g_warmup_loop_count = 0/' -e 's/^        benchmark("\([^"]*\)", /        if (!strcmp(getenv("ONLY"), "\1")) &/' ncnn/benchmark/benchncnn.cpp >arm/one.cpp
+$T-g++ $F -O3 -static -fopenmp -w -Iarm/src -Iarm/benchmark -Incnn/src -Incnn/benchmark arm/one.cpp arm/src/libncnn.a -o arm/one
+one() { ONLY=$1 /usr/bin/time -o out/t.$1.$2 -f %U timeout 300 ../qemu-arm-static -cpu cortex-a7 arm/one 1 1 0 -1 0 "${@:3}" >/dev/null 2>&1; echo "$1 $2: $(tail -1 out/t.$1.$2) s"; }
+export -f one
+{ printf '%s ref\n' squeezenet mobilenet mobilenet_v3 resnet18
+  printf "acc %s param=../models/acc.param 'shape=[%s,64,1]'\n" 256 256 512 512 1024 1024
+  printf "b3 %s param=../models/b3.ncnn.param 'shape=[%s,48,3]'\n" 480 480 960 960
+  printf "tiny %s param=../models/tiny.ncnn.param 'shape=[%s,48,3]'\n" 480 480 960 960
+} | sed 's/^/one /' | tr '\n' '\0' | xargs -0 -P6 -I{} bash -c '{}' | tee out/bench.txt
