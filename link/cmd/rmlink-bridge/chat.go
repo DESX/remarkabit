@@ -292,6 +292,18 @@ func claudeBin() string {
 
 const transcribePrompt = `The image file %s shows handwriting written with a pen on a tablet: a short message meant for a coding assistant. Transcribe it exactly. Keep the writer's words, spelling of names and punctuation; join the lines into normal sentences. If a word is unclear, give your best reading. Reply with only the transcribed text, nothing else.`
 
+// transcribeArgs runs the Claude that reads the handwriting with the least
+// it needs: the Read tool only (--tools, not --allowedTools, which only
+// pre-approves and leaves the user's own allow rules, such as python3 or ssh,
+// in force), no user, project or local settings, file tools confined to the
+// working directory (the chat folder, where the image is), no MCP servers, and
+// no CLAUDE.md, hooks, plugins or skills.
+func transcribeArgs(path string) []string {
+	return []string{"-p", "--model", "sonnet",
+		"--tools", "Read", "--restricted", "--strict-mcp-config", "--safe-mode",
+		"--", fmt.Sprintf(transcribePrompt, path)}
+}
+
 func transcribe(strokes [][]float64) (string, error) {
 	if err := checkStrokes(strokes); err != nil {
 		return "", err
@@ -311,8 +323,7 @@ func transcribe(strokes [][]float64) (string, error) {
 	f.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, claudeBin(), "-p", "--model", "sonnet", "--allowedTools", "Read",
-		"--", fmt.Sprintf(transcribePrompt, path))
+	cmd := exec.CommandContext(ctx, claudeBin(), transcribeArgs(path)...)
 	cmd.Dir = chatDir
 	out, err := cmd.Output()
 	if err != nil {
