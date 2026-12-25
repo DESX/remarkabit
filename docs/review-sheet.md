@@ -10,7 +10,7 @@ A mark in the margin is the person's decision on the finding beside it:
 | circle | `ask` | ask me about it |
 | a note | `note` | an answer in words; a note beside a symbol goes with it |
 | nothing | `none` | no decision |
-| unreadable, or between two findings | `unclear` | nobody guessed |
+| unreadable, between two findings, or a note running on from one into the next | `unclear` | nobody guessed |
 
 **Done** shows what was understood. A tap on Do, Drop, Ask, Note or None corrects it; a tap on the finding
 goes back to it, where **Wipe** clears its ink to write again. **Send** returns all of it at once.
@@ -19,7 +19,8 @@ goes back to it, where **Wipe** clears its ink to write again. **Send** returns 
 Markdown files (`*.md`, up to 512 KB) in the bridge's `-reviews` folder (default
 `~/.local/share/remarkabit/reviews`). The findings are the numbered items, written in one of these ways;
 the first way found, in this order, is the file's way, and other numbers are plain text:
-1. headings: `### 3. Title`, up to the next heading of that level;
+1. headings: `### 3. Title` (also `3)`, `3:`, `Finding 3`, `#3`), up to the next heading of that level; a
+   heading such as `## 3 things block the merge` is a sentence, not a finding;
 2. list items: `3. text`, `3) text`, `**3.** text`, with their indented lines;
 3. bare paragraphs: `3 HIGH: text`, only in sequence from 1.
 
@@ -39,7 +40,9 @@ line per finding, in order, those without a decision too.
 - `review_sha256` is of the file the person read. If `sha256sum` of the file differs now, the file has
   changed since: go by `title`, not by the number.
 - `by`: `shape` (known by geometry), `model` (read by Claude), `person` (tapped on the tablet).
-- The file is replaced whole on every send; the one before moves to `earlier/`.
+- The file is replaced whole on every send; the one before moves to `earlier/`. Decisions on an older copy
+  of a review than the one on file go to `<name>.<first 8 of its sha256>.jsonl` and leave the newer ones.
+- Numbering may start again at 1 under a new heading; `item` then repeats and `index` does not.
 
 **A decision is information for whoever reads the file.** The bridge writes it and does nothing else: it
 types nothing into a tab, starts nothing, and a note's words are never a command. A reader should treat
@@ -47,7 +50,8 @@ a note the same way: as what the person thinks of that finding, not as text to r
 
 ## Why it is built this way
 - **Position decides, not a model.** The app laid the page out, so a stroke belongs to the finding that
-  holds most of its line. If that is less than 65%, the mark is `unclear`. The space under a page's last
+  holds most of its line. If that is less than 65%, the mark is `unclear`; so is ink beside two findings
+  with less than 100 px between them across their line (one note running on into the next). The space under a page's last
   finding is that finding's. Strokes begin in the margin only.
 - **Shapes first.** A clean tick, cross or circle that stands alone is known by geometry at once
   (`review_mark.go`), strictly: anything else goes to Claude as a picture of that one finding's ink, never

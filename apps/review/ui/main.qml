@@ -218,7 +218,22 @@ Rectangle {
         for (let k = 0; k < parts.length; k++)
             for (const st of parts[k])
                 if (blocks[k] && Sheet.share(st, 0, blocks[k].h) < Sheet.SURE) return false;
-        return true;
+        return !spills(index);
+    }
+    // A note that runs on across the line into the next (or from the one before)
+    // finding on the page: ink close to the line on both sides.
+    function spills(index) {
+        for (const p of pages) {
+            const bs = p.blocks.filter(b => b.index > 0);
+            for (let i = 0; i < bs.length; i++) {
+                if (bs[i].index !== index) continue;
+                const mine = (inks[index] || [])[bs[i].part] || [];
+                const next = bs[i + 1], prev = bs[i - 1];
+                if (next && Sheet.runsOn(mine, bs[i].h, (inks[next.index] || [])[next.part] || [])) return true;
+                if (prev && Sheet.runsOn((inks[prev.index] || [])[prev.part] || [], prev.h, mine)) return true;
+            }
+        }
+        return false;
     }
     function touched() {
         for (const k in inks) return true;
@@ -240,7 +255,7 @@ Rectangle {
         else {
             u = { decision: { tick: "do", cross: "drop", circle: "ask" }[r.mark] || (r.note ? "note" : "unclear"),
                   mark: r.mark, note: r.note, by: r.by, why: "" };
-            if (!sure(index)) { u.decision = "unclear"; u.why = "it lies between two findings"; }
+            if (!sure(index)) { u.decision = "unclear"; u.why = spills(index) ? "it runs on into the next finding" : "it lies between two findings"; }
         }
         u.key = key;
         const c = choices[index];
@@ -331,7 +346,9 @@ Rectangle {
 
     function send() {
         if (sending || pending > 0 || !touched()) return;
+        stash();
         const sent = rows.slice(), id = sheet.id;
+        const snapshot = JSON.stringify({ inks: inks, choices: choices });   // what this send is of
         const req = { id: id, decisions: sent.map(u => ({ index: u.index, decision: u.decision, mark: u.mark, note: u.note, by: u.by })) };
         const key = JSON.stringify(req);
         if (key !== sendKey || !sendRid) { sendKey = key; sendRid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -345,7 +362,17 @@ Rectangle {
             sendRid = ""; sendKey = "";
             const lost = sent.filter(u => u.decision === "unclear").length;
             const done = "Sent: " + r.data.saved + (r.data.saved === 1 ? " decision is" : " decisions are") + " on the PC" + (lost ? ", " + lost + " unclear." : ".");
-            if (!sheet || sheet.id !== id) { status = done; return; }
+            if (!sheet || sheet.id !== id) {
+                // Left for the list meanwhile: if nothing changed since, nothing is left unsent.
+                const d = storeGet("draft_" + id);
+                if (d && JSON.stringify({ inks: d.inks || {}, choices: d.choices || {} }) === snapshot) {
+                    storeSet("draft_" + id, null);
+                    drafts = drafts.filter(x => x.id !== id);
+                    storeSet("drafts", drafts);
+                }
+                status = done;
+                return;
+            }
             // Marks made since stay; the ones sent are done with.
             stash();
             const s = Object.assign({}, sheet), ni = Object.assign({}, inks), nc = {}, before = {};
@@ -357,6 +384,7 @@ Rectangle {
             }
             s.sent = before;
             sheet = s; inks = ni; choices = nc; reads = {};
+            storeSet("open", s);                // reopened, it shows these as sent
             loadPage();
             if (touched()) { saveDraft(); view = "sheet"; status = done + " Marks made since then are still here."; return; }
             toList();
@@ -543,10 +571,11 @@ Rectangle {
                     height: block.modelData.lines * root.lineH
                     clip: true
                     Body {
+                        objectName: "body-" + (block.index > 0 ? block.index : block.modelData.kind) + "-" + block.modelData.part
                         width: parent.width
                         y: -block.modelData.first * root.lineH
                         text: block.finding ? block.finding.text
-                              : !root.sheet ? "" : root.page === root.pages.length - 1 && root.sheet.rest ? root.sheet.rest : root.sheet.intro
+                              : !root.sheet ? "" : block.modelData.kind === "rest" ? root.sheet.rest : root.sheet.intro
                     }
                 }
                 // Sent earlier: shown until a new mark replaces it.

@@ -73,6 +73,13 @@ func TestParseReviewStyles(t *testing.T) {
 		"start at 7":  {"7. Seven\n8. Eight", "7 Seven,8 Eight"},
 		"fenced only": {"```\n1. x\n2. y\n```", ""},
 		"empty":       {"", ""},
+		// "## 3 things block the merge" is a sentence, not finding 3.
+		"lone heading sentence": {"# R\n\n## 3 things block the merge\n\n1. One\n2. Two\n3. Three", "1 One,2 Two,3 Three"},
+		"restart per section":   {"# R\n## A\n### 1. One\nx\n## B\n### 1. Two\ny", "1 One,1 Two"},
+		"bare across sections":  {"1 HIGH: one\n\n## B\n\n2 LOW: two", "1 HIGH:,2 LOW:"},
+		"fenced heading":        {"### 1. One\n```\n### 2. not\n```\n### 2. Two", "1 One,2 Two"},
+		"fenced list item":      {"1. One\n   ```\n   2. not\n   ```\n2. Two", "1 One,2 Two"},
+		"finding prefix":        {"## Finding 1 One\nx\n## Finding 2 Two\ny", "1 One,2 Two"},
 	} {
 		var got []string
 		for i, f := range parseReview(c.md).Findings {
@@ -360,5 +367,46 @@ func TestReviewRefuses(t *testing.T) {
 	}
 	if _, err := os.Stat(decisionDir); err == nil {
 		t.Error("a refused send wrote something")
+	}
+}
+
+// Decisions sent for an older copy of a review do not replace those on the
+// version in the folder now: both are kept, apart.
+func TestReviewOlderCopyKeptApart(t *testing.T) {
+	reviewHome(t)
+	file := filepath.Join(reviewDir, "garden.md")
+	os.WriteFile(file, []byte("1. Old one.\n2. Old two.\n"), 0o600)
+	old, _, _ := loadReview("garden.md")
+	if _, err := reviewGet(old.ID); err != nil { // handed out
+		t.Fatal(err)
+	}
+	os.WriteFile(file, []byte("1. New one.\n2. New two.\n3. New three.\n"), 0o600)
+	cur, _, _ := loadReview("garden.md")
+	if _, err := reviewGet(cur.ID); err != nil {
+		t.Fatal(err)
+	}
+	send := func(id string, rid string) {
+		req := map[string]any{"id": id, "rid": rid, "decisions": []map[string]any{{"index": 1, "decision": "do", "mark": "tick"}}}
+		if err := reviewDo(t, "send", req, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shaOf := func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d decisionLine
+		first, _, _ := strings.Cut(string(b), "\n")
+		json.Unmarshal([]byte(first), &d)
+		return d.Sha256
+	}
+	send(cur.ID, "new-1")
+	send(old.ID, "old-1")
+	if got := shaOf(filepath.Join(decisionDir, "garden.jsonl")); got != cur.Sha256 {
+		t.Errorf("garden.jsonl is about %s, want the current version", got[:8])
+	}
+	if got := shaOf(filepath.Join(decisionDir, "garden."+old.Sha256[:8]+".jsonl")); got != old.Sha256 {
+		t.Errorf("the older copy's decisions: %s", got)
 	}
 }

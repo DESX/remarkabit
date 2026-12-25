@@ -735,18 +735,20 @@ def test_review(data, api):
     # Half of a line in 6, half in 7 (same page) must not count for either silently.
     n6, b6 = where(6)
     n7, b7 = where(7)
+    check("review: findings 6 and 7 share a page (for the next check)", n6 == n7, f"pages {n6}, {n7}")
     if n6 == n7:
         go(6)
         pen([(200, b7["y"] - 60), (260, b7["y"] + 60)])
     a.pump(1500)
     check("review: a mark on a finding's second page is that finding's", own().get(4) == 1, str(own()))
     check("review: ink in the space under the last finding is that finding's", own().get(8) == 3, str(own()))
-    before = json.dumps(a.prop("inks"), sort_keys=True)
-    for k in range(len(pages)):
+    def inks_now():               # parts without strokes are no ink
+        return json.dumps({k: [p for p in v if p] for k, v in a.prop("inks").items()}, sort_keys=True)
+    before = inks_now()
+    for k in list(range(len(pages))) + [0]:
         a.ev(f"turnTo({k})")
         a.pump(30)
-    a.ev("turnTo(0)")
-    check("review: turning pages does not change the ink", json.dumps(a.prop("inks"), sort_keys=True) == before)
+    check("review: turning pages does not change the ink", inks_now() == before and before != "{}", before[:80])
 
     # What was understood; nothing is sent by looking.
     S["delay"]["review.read"] = 0.3
@@ -857,13 +859,126 @@ def test_review(data, api):
     a.close()
 
 
+def test_review_more(data, api):
+    """The second review's cases: closing text over a page, a note running into
+    the next finding, decisions kept after a restart, a send finished from the list."""
+    from PySide6.QtCore import QEvent
+    rest = " ".join(f"Closing remark {k}: nothing else was checked in this part of the code." for k in range(1, 80))
+    sh = {"id": "00000000000000bb", "name": "short.md", "sha256": "1" * 64, "title": "Short review",
+          "intro": "Two things.", "rest": rest, "sent": {},
+          "findings": [{"index": i + 1, "item": str(i + 1), "section": "", "title": t, "text": t}
+                       for i, t in enumerate(["Alpha.", "Beta.", "Gamma.", "Delta.", "Epsilon."])]}
+    S["sheets"][sh["id"]] = sh
+    S["reviews"].append({"id": sh["id"], "name": "short.md", "title": sh["title"], "findings": 5, "time": 1766600000001, "decided": False})
+    S["read"] = lambda b: {"ok": True, "data": {"mark": "tick", "note": "", "by": "shape"} if len(b["strokes"]) == 1
+                           else {"mark": "none", "note": "a note", "by": "model"}}
+    a = App("review", data, api)
+    a.ev("toList()")
+    a.ev(f"open('{sh['id']}')")
+    a.until(lambda: a.prop("view") == "sheet" and a.prop("sheet")["id"] == sh["id"], 3000)
+    pages = a.prop("pages")
+
+    # Closing text longer than a page: its own text on every page it is on.
+    rest_pages = [n for n, p in enumerate(pages) if any(b["kind"] == "rest" for b in p["blocks"])]
+    wrong = []
+    for n in rest_pages:
+        a.ev(f"turnTo({n})")
+        a.pump(50)
+        for b in pages[n]["blocks"]:
+            if b["kind"] == "rest" and a.find(f"body-rest-{b['part']}").property("text") != rest:
+                wrong.append(n)
+    a.ev("turnTo(0)")
+    a.pump(50)
+    check("review: closing text over a page shows on all its pages, never the intro",
+          len(rest_pages) >= 2 and not wrong, f"rest on pages {rest_pages}, wrong on {wrong}")
+
+    def where(i):
+        for n, p in enumerate(pages):
+            for b in p["blocks"]:
+                if b["index"] == i and b["part"] == 0:
+                    return n, b
+    t = [0]
+    def pen(pts):
+        o = a.find("ink").mapToScene(a.P.QPointF(0, 0))
+        m = a.find("marginPen")
+        for k, (x, y) in enumerate(pts):
+            t[0] += 1
+            a.ev(f"0") if False else None
+            from PySide6.QtQml import QQmlExpression, qmlContext
+            ex = QQmlExpression(qmlContext(m), m, f"testStream = true; _streamSample({t[0]}, {x + o.x()}, {y + o.y()}, 900, 3)")
+            ex.evaluate()
+        ex = QQmlExpression(qmlContext(m), m, f"_streamSample({t[0] + 1}, {pts[-1][0] + o.x()}, {pts[-1][1] + o.y()}, 0, 2)")
+        ex.evaluate()
+        a.pump(10)
+    line = lambda x0, y: [(x0 + 4 * k, y + (k % 6) * 3) for k in range(60)]
+    tick = lambda y, x=120: [(x, y + 90), (x + 15, y + 110), (x + 30, y + 130), (x + 70, y + 85), (x + 110, y + 40)]
+    got = lambda: {r["index"]: r["decision"] for r in a.prop("rows")}
+
+    # A three-line note beside finding 1 whose last line is beside finding 2.
+    n1, b1 = where(1)
+    n2, b2 = where(2)
+    check("review: findings 1 and 2 share a page (for the next check)", n1 == n2)
+    a.ev(f"turnTo({n1})")
+    a.pump(50)
+    for y in (b1["y"] + b1["h"] - 150, b1["y"] + b1["h"] - 80, b2["y"] + 15):
+        pen(line(60, y))
+    a.pump(1500)
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: a note that runs on into the next finding is unclear for both",
+          got().get(1) == "unclear" and got().get(2) == "unclear", str(got()))
+    a.tap("back", 100)
+    a.ev("wipe(1); wipe(2)")
+
+    # Marks, a send, a mark made during it; then the app restarts: the decisions sent still show.
+    n3, b3 = where(3)
+    a.ev(f"turnTo({n3})")
+    a.pump(50)
+    pen(tick(b3["y"]))
+    a.pump(1500)
+    S["delay"]["review.send"] = 1.0
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    a.ev("send()")
+    a.pump(100)
+    a.ev("view = 'sheet'")
+    n4, b4 = where(4)
+    a.ev(f"turnTo({n4})")
+    a.pump(50)
+    pen(tick(b4["y"]))
+    a.until(lambda: not a.prop("sending"), 4000)
+    S["delay"].pop("review.send")
+    a.pump(1500)
+    a.close()
+    a = App("review", data, api)
+    a.until(lambda: a.prop("view") == "sheet", 3000)
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: after a send with a mark made meanwhile and a restart, the decisions sent still show",
+          got().get(3) == "do" and got().get(4) == "do", str(got()))
+
+    # A send finished while the list is showing: nothing is left 'not sent'.
+    S["delay"]["review.send"] = 1.0
+    a.ev("send()")
+    a.pump(100)
+    a.ev("toList()")
+    a.until(lambda: not a.prop("sending"), 4000)
+    S["delay"].pop("review.send")
+    a.pump(200)
+    subs = [r["sub"] for r in a.prop("listRows") if r["id"] == sh["id"]]
+    check("review: a send finished from the list leaves nothing marked 'not sent'",
+          not [d for d in a.prop("drafts") if d["id"] == sh["id"]] and subs and "not sent" not in subs[0], str(subs))
+    a.close()
+
+
 def run_one(name):
     data = tempfile.mkdtemp(prefix=f"rvapps-{name}-")
     os.environ["XDG_DATA_HOME"] = os.environ["XDG_CONFIG_HOME"] = data
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
     api = serve()
-    {"diagram": test_diagram, "chat": test_chat, "review": test_review, "maze": test_maze}[name](data, api)
+    {"diagram": test_diagram, "chat": test_chat, "review": lambda d, a: (test_review(d, a), test_review_more(d, a)),
+     "maze": test_maze}[name](data, api)
     import preview as P
     warns = [w for w in P.problems]
     check(f"{name}: no QML warnings", not warns, "; ".join(warns[:3]))

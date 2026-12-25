@@ -31,8 +31,10 @@ type sheet struct {
 }
 
 var (
-	reHeading  = regexp.MustCompile(`^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$`)
-	reNumHead  = regexp.MustCompile(`^(?:\*\*)?(?:Finding\s+|#)?(\d{1,3})(?:\*\*)?(?:[.):]\s*|\s+)(\S.*)$`)
+	reHeading = regexp.MustCompile(`^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$`)
+	// "3. Title", "3) Title", "3: Title", or "Finding 3 Title" / "#3 Title";
+	// not "3 things block the merge", which is a sentence.
+	reNumHead  = regexp.MustCompile(`^(?:\*\*)?(?:(?:Finding\s+|#)(\d{1,3})(?:\*\*)?(?:[.):]\s*|\s+)|(\d{1,3})(?:\*\*)?[.):]\s*)(\S.*)$`)
 	reNumList  = regexp.MustCompile(`^ {0,2}(\*\*)?(\d{1,3})[.)](\*\*)?\s+(\S.*)$`)
 	reNumBare  = regexp.MustCompile(`^(\d{1,3}):?\s+(\S.*)$`)
 	reFence    = regexp.MustCompile("^\\s*(```|~~~)")
@@ -64,8 +66,8 @@ func startOf(style int, line string, afterBlank bool, prev int) (n int, rest str
 		if m == nil {
 			return 0, "", false
 		}
-		n, _ = strconv.Atoi(m[1])
-		return n, m[2], true
+		n, _ = strconv.Atoi(m[1] + m[2])
+		return n, m[3], true
 	case styleList:
 		m := reNumList.FindStringSubmatch(line)
 		if m == nil {
@@ -175,7 +177,7 @@ func parseReview(md string) sheet {
 					section = plainInline(h[2])
 					other(l)
 				}
-				if style == styleList {
+				if style != styleBare { // numbering may start again under a new heading
 					prev = 0
 				}
 				return

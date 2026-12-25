@@ -2,8 +2,8 @@
 // stroke is. The page is ours, so a mark belongs to a finding by position alone.
 .pragma library
 
-// Cut a sheet into pages of blocks {index, part, first, lines, y, h, section}.
-//   index 0: text of no finding (the intro, or the rest at the end), no margin
+// Cut a sheet into pages of blocks {index, part, first, lines, y, h, section, kind}.
+//   index 0: text of no finding, no margin; kind "intro" or "rest" says which
 //   part:    0, 1, ... for a finding longer than a page
 //   first, lines: the text lines shown
 // lineCount(text, wide) measures; d: {pageH, lineH, pad, minH, sectionH}.
@@ -13,7 +13,7 @@ function layout(sheet, lineCount, d) {
     const pages = [];
     let page = null, y = 0;
     const turn = () => { page = { blocks: [], penTop: -1 }; pages.push(page); y = 0; };
-    const put = (index, text, section) => {
+    const put = (index, text, section, kind) => {
         const total = Math.max(1, lineCount(text, index === 0));
         const min = index === 0 ? 0 : d.minH;
         let first = 0, part = 0;
@@ -30,14 +30,14 @@ function layout(sheet, lineCount, d) {
             }
             const h = Math.max(min, extra + lines * d.lineH);
             if (index > 0 && page.penTop < 0) page.penTop = y;
-            page.blocks.push({ index: index, part: part, first: first, lines: lines, y: y, h: h, section: head ? section : "" });
+            page.blocks.push({ index: index, part: part, first: first, lines: lines, y: y, h: h, section: head ? section : "", kind: kind || "" });
             y += h;
             first += lines;
             part++;
         }
     };
     turn();
-    if (sheet.intro) put(0, sheet.intro, "");
+    if (sheet.intro) put(0, sheet.intro, "", "intro");
     let section = "";
     for (const f of sheet.findings) {
         put(f.index, f.text, f.section !== section ? f.section : "");
@@ -47,8 +47,29 @@ function layout(sheet, lineCount, d) {
         const last = p.blocks[p.blocks.length - 1];
         if (last && last.index > 0) last.h = d.pageH - last.y;
     }
-    if (sheet.rest) { turn(); put(0, sheet.rest, ""); }
+    if (sheet.rest) { turn(); put(0, sheet.rest, "", "rest"); }
     return pages;
+}
+
+// Ink beside two findings with less than this (px) between them across the
+// line that parts them is one note running on from one into the other: it is
+// neither's for sure. (A note's lines are ~65 px apart; two separate marks,
+// each beside its own finding's text, leave 170 px or more.)
+const SPILL = 100;
+
+// The highest ("top") or lowest ("bottom") point of strokes; null if none.
+function edgeOf(strokes, edge) {
+    let v = null;
+    for (const st of strokes)
+        for (let i = 1; i < st.length; i += 2)
+            if (v === null || (edge === "top" ? st[i] < v : st[i] > v)) v = st[i];
+    return v;
+}
+
+// Whether ink low in block a (height ha) and high in the block after it run on.
+function runsOn(aStrokes, ha, bStrokes) {
+    const low = edgeOf(aStrokes, "bottom"), high = edgeOf(bStrokes, "top");
+    return low !== null && high !== null && (ha - low) + high < SPILL;
 }
 
 // How much of a stroke's line lies between y0 and y1, 0..1 (a dot: 0 or 1).

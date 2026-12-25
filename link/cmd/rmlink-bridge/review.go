@@ -356,6 +356,13 @@ func reviewSend(req reviewSendReq) (any, error) {
 	decisionMu.Lock()
 	defer decisionMu.Unlock()
 	path := decisionFile(s)
+	older := false
+	if old, err := os.ReadFile(path); err == nil && newerOnFile(s, old) {
+		// The file holds decisions on a newer version of the review than the
+		// copy these are about: keep both, apart.
+		path = filepath.Join(decisionDir, strings.TrimSuffix(s.Name, ".md")+"."+s.Sha256[:8]+".jsonl")
+		older = true
+	}
 	if old, err := os.ReadFile(path); err == nil {
 		keep := filepath.Join(decisionDir, "earlier", strings.TrimSuffix(s.Name, ".md")+"."+now.Format("20060102-150405.000")+".jsonl")
 		if err := writeAtomic(keep, old); err != nil {
@@ -367,6 +374,18 @@ func reviewSend(req reviewSendReq) (any, error) {
 	if err := writeAtomic(path, out.Bytes()); err != nil {
 		return nil, err
 	}
-	log.Printf("review: %d decision(s) on %s", saved, s.Name)
-	return map[string]any{"saved": saved, "file": filepath.Base(path)}, nil
+	log.Printf("review: %d decision(s) on %s%s", saved, s.Name, map[bool]string{true: " (an older copy: kept apart)"}[older])
+	return map[string]any{"saved": saved, "file": filepath.Base(path), "older": older}, nil
+}
+
+// newerOnFile: the decisions in old are about another version of the review,
+// and that version is the one in the reviews folder now (so s is older).
+func newerOnFile(s sheet, old []byte) bool {
+	var d decisionLine
+	first, _, _ := bytes.Cut(old, []byte("\n"))
+	if json.Unmarshal(first, &d) != nil || d.Sha256 == "" || d.Sha256 == s.Sha256 {
+		return false
+	}
+	now, _, err := loadReview(s.Name)
+	return err == nil && now.Sha256 == d.Sha256
 }

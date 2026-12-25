@@ -49,3 +49,14 @@ func TestOnlyReviewedClaudeCalls(t *testing.T) {
 		t.Errorf("claudeBin() is used %d times: give any new claude call strict arguments and a test", n)
 	}
 }
+
+// The review sheet's mark reader is started the same way.
+func TestMarkReaderArgsAreStrict(t *testing.T) {
+	args := inkArgs(markPrompt, "/x/mark.png")
+	if strings.Join(args[:len(args)-1], " ") != strings.Join(transcribeArgs("/x/ink.png")[:len(args)-1], " ") {
+		t.Errorf("marks: %q", args)
+	}
+	if !strings.Contains(args[len(args)-1], "/x/mark.png") {
+		t.Errorf("prompt %q", args[len(args)-1])
+	}
+}
