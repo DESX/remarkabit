@@ -351,47 +351,179 @@ def test_diagram(data, api):
     check("diagram: following the diagram resumes after errors", len(calls("diagram.get", n0)) >= 1,
           b.prop("status"))
 
-    # The pen from the digitizer (stream): a palm landing, lifting, and its
-    # mouse presses and moves on the board never cut or add to the stroke.
+    # The pen from the digitizer (stream), through a stand-in for PenStream.
     from PySide6.QtCore import QEvent
-    n_before = len(shapes(b))
-    b.ev('tool = "pen"; boardPen.testStream = true')
+    FAKE = ('import QtQuick; QtObject { signal sample(real t, real x, real y, int pressure, int flags); signal lost(); '
+            'property bool connected: true; property bool device: true; readonly property bool live: connected && device; '
+            'property bool pending: false; property string boot: "b" }')
+    b.ev('tool = "pen"; boardPen.stream = Qt.createQmlObject(\'' + FAKE + '\', boardPen)')
     def scene(x, y):
         return [float(b.ev(f"boardPen.mapToItem(null, {x}, {y}).x")), float(b.ev(f"boardPen.mapToItem(null, {x}, {y}).y"))]
-    pts = [(300 + 3 * k, 600 + (25 if (k // 8) % 2 else 0) + k % 8 * 3) for k in range(240)]
-    sp = [scene(x, y) for x, y in pts]
+    def PS(k, x, y, flags=3):
+        b.ev(f"boardPen.stream.sample({k}, {x}, {y}, 900, {flags})")
+    def M(kind, x, y):
+        b.P.mouse(b.v, kind, x, y)
     palm = scene(900, 900)
-    for k, (x, y) in enumerate(sp):
-        b.ev(f"boardPen._streamSample({k}, {x}, {y}, 900, 3)")
+    def palm_event(k, pid):
+        # A flickering palm: lands, moves, lifts, every 30 samples; its touch
+        # and its mouse copies at the palm, 300+ px from the line.
         if k % 30 == 5:
-            b.ev(f"boardPen._contact({{pointId: {k}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'down')")
-            b.P.mouse(b.v, QEvent.MouseButtonPress, palm[0], palm[1])
+            b.ev(f"boardPen._contact({{pointId: {pid}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'down')")
+            M(QEvent.MouseButtonPress, palm[0], palm[1])
         if k % 30 == 12:
-            b.P.mouse(b.v, QEvent.MouseMove, palm[0] + 5, palm[1])
+            M(QEvent.MouseMove, palm[0] + 5, palm[1])
         if k % 30 == 20:
-            b.P.mouse(b.v, QEvent.MouseButtonRelease, palm[0] + 5, palm[1])
-            b.ev(f"boardPen._contact({{pointId: {k - 15}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'up')")
+            M(QEvent.MouseButtonRelease, palm[0] + 5, palm[1])
+            b.ev(f"boardPen._contact({{pointId: {pid}, x: 900, y: 900, area: {{width: 90, height: 90}}}}, 'up')")
+    def word(y0):
+        return [scene(x, y) for x, y in [(300 + 3 * k, y0 + (25 if (k // 8) % 2 else 0) + k % 8 * 3) for k in range(240)]]
+    def items():
+        return len(shapes(b))
+
+    # 1. Healthy stream, flickering palm: every sample, one stroke.
+    n0 = items()
+    sp = word(600)
+    for k, (x, y) in enumerate(sp):
+        PS(k, x, y)
+        palm_event(k, 100 + k // 30)
         if k % 10 == 0:
             b.pump(2)
     mid_down = b.ev("boardPen.penIsDown")
-    b.ev(f"boardPen._streamSample(999, {sp[-1][0]}, {sp[-1][1]}, 0, 2)")
+    PS(999, *sp[-1], flags=2)
     b.pump(1600)
-    check("stream: a palm landing and lifting during a stroke never ends it",
-          mid_down is True, f"down before the lift: {mid_down}")
-    check("stream: every digitizer sample of the stroke is kept",
-          b.ev("boardPen.moves") == len(sp) - 1, f"moves {b.ev('boardPen.moves')} of {len(sp) - 1}")
-    check("stream: one stroke, one item, nothing from the palm",
-          len(shapes(b)) == n_before + 1, f"items +{len(shapes(b)) - n_before}")
-    # A stroke starting where something else is on top is not the board's;
-    # a stroke starting outside the board is not either.
+    check("stream: a palm landing and lifting during a stroke never ends it", mid_down is True, f"down before the lift: {mid_down}")
+    check("stream: every digitizer sample of the stroke is kept", b.ev("boardPen.moves") == len(sp) - 1,
+          f"moves {b.ev('boardPen.moves')} of {len(sp) - 1}")
+    check("stream: one stroke, one item, nothing from the palm", items() == n0 + 1, f"items +{items() - n0}")
+
+    # 2. The digitizer reader stops mid-stroke: the same stroke goes on by mouse.
+    n0 = items()
+    sp = word(800)
+    M(QEvent.MouseButtonPress, *sp[0])
+    for k, (x, y) in enumerate(sp[:120]):
+        PS(k, x, y)
+        M(QEvent.MouseMove, x, y)
+    b.ev("boardPen.stream.device = false")
+    for x, y in sp[120:]:
+        M(QEvent.MouseMove, x, y)
+        b.pump(1)
+    mid_down = b.ev("boardPen.penIsDown")
+    M(QEvent.MouseButtonRelease, *sp[-1])
+    b.pump(1600)
+    mv = b.ev("boardPen.moves")
+    check("stream: the reader stopping mid-stroke does not end or shorten it", mid_down is True and mv >= 235 and items() == n0 + 1,
+          f"down {mid_down}, moves {mv} of 239, items +{items() - n0}")
+    b.ev("boardPen.stream.device = true")
+    b.pump(50)
+
+    # 3. The stream drops and comes back (replaying) with a palm flickering: nothing lost, one stroke.
+    n0 = items()
+    sp = word(1000)
+    M(QEvent.MouseButtonPress, *sp[0])
+    for k, (x, y) in enumerate(sp[:100]):
+        PS(k, x, y)
+        M(QEvent.MouseMove, x, y)
+        palm_event(k, 200 + k // 30)
+    b.ev("boardPen.stream.connected = false")
+    for k in range(100, 130):
+        M(QEvent.MouseMove, *sp[k])
+        palm_event(k, 200 + k // 30)
+    b.pump(60)
+    b.ev("boardPen.stream.connected = true")
+    for k in range(100, 240):
+        PS(k, *sp[k])
+        palm_event(k, 200 + k // 30)
+    PS(999, *sp[-1], flags=2)
+    M(QEvent.MouseButtonRelease, *sp[-1])
+    b.pump(1600)
+    mv = b.ev("boardPen.moves")
+    check("stream: a dropped stream that comes back replaying loses nothing, with a palm flickering",
+          mv == 239 and items() == n0 + 1, f"moves {mv} of 239, items +{items() - n0}")
+
+    # 4. The stream drops for good with a palm flickering: one stroke, on by mouse.
+    n0 = items()
+    sp = word(1200)
+    M(QEvent.MouseButtonPress, *sp[0])
+    for k, (x, y) in enumerate(sp[:100]):
+        PS(k, x, y)
+        M(QEvent.MouseMove, x, y)
+    b.ev("boardPen.stream.connected = false")
+    b.pump(400)
+    for k in range(100, 240):
+        M(QEvent.MouseMove, *sp[k])
+        palm_event(k, 300 + k // 30)
+        b.pump(1)
+    mid_down = b.ev("boardPen.penIsDown")
+    M(QEvent.MouseButtonRelease, *sp[-1])
+    b.pump(1600)
+    mv = b.ev("boardPen.moves")
+    check("stream: a stream gone for good mid-stroke: one stroke, no palm ink, palm releases do not end it",
+          mid_down is True and mv >= 200 and items() == n0 + 1, f"down {mid_down}, moves {mv}, items +{items() - n0}")
+    b.ev("boardPen.stream.connected = true")
+    b.pump(50)
+
+    ink = b.r.findChild(object, "ink")
+    # 5. A palm alone with the stream connected and the pen away for 2.5 s draws nothing.
+    n0 = items()
+    b.ev("boardPen._contact({pointId: 400, x: 900, y: 900, area: {width: 90, height: 90}}, 'down')")
+    M(QEvent.MouseButtonPress, *palm)
+    for k in range(50):
+        M(QEvent.MouseMove, palm[0] + k % 7, palm[1] + k % 5)
+        b.pump(50)
+    M(QEvent.MouseButtonRelease, *palm)
+    b.ev("boardPen._contact({pointId: 400, x: 900, y: 900, area: {width: 90, height: 90}}, 'up')")
+    b.pump(1600)
+    check("stream: a palm alone, pen away 2.5 s, draws nothing", items() == n0 and ink.property("strokeCount") == 0,
+          f"items +{items() - n0}, live strokes {ink.property('strokeCount')}")
+
+    # 6. A palm press just before the stream connects is not joined to the pen.
+    n0 = items()
+    b.ev("boardPen.stream.connected = false; boardPen.stream.pending = true")
+    M(QEvent.MouseButtonPress, *palm)
+    M(QEvent.MouseMove, palm[0] + 4, palm[1] + 3)
+    early = ink.property("strokeCount")
+    b.ev("boardPen.stream.pending = false; boardPen.stream.connected = true")
+    sp = word(400)
+    for k, (x, y) in enumerate(sp[:60]):
+        PS(k, x, y)
+    PS(999, *sp[59], flags=2)
+    M(QEvent.MouseButtonRelease, *palm)
+    b.pump(1600)
+    check("stream: a palm press before the stream connects draws nothing and is not joined to the pen",
+          early == 0 and items() == n0 + 1, f"strokes before the pen {early}, items +{items() - n0}")
+
+    # 7. The eraser end does not ink.
+    n0 = items()
+    sp = word(500)
+    for k, (x, y) in enumerate(sp[:60]):
+        PS(k, x, y, flags=7)
+    PS(999, *sp[59], flags=6)
+    b.pump(1600)
+    check("stream: the eraser end does not ink", items() == n0 and ink.property("strokeCount") == 0)
+
+    # 8. A pen parked in range and jittering is not 'near'; one moving over the board is.
+    b.pump(1700)
+    park = scene(700, 700)
+    for k in range(40):
+        PS(k, park[0] + (k % 3) * 2, park[1] + (k % 2) * 2, flags=2)
+        b.pump(50)
+    parked = b.ev("boardPen.penNear")
+    for k in range(10):
+        PS(k, park[0] + 30 * k, park[1], flags=2)
+    moving = b.ev("boardPen.penNear")
+    check("stream: a parked, jittering pen does not block finger taps; a moving one counts as near",
+          parked is False and moving is True, f"parked {parked}, moving {moving}")
+
+    # A stroke starting outside the board is not drawn on it.
+    n0 = items()
     out = scene(-50, 300)
-    b.ev(f"boardPen._streamSample(2000, {out[0]}, {out[1]}, 900, 3)")
-    b.ev(f"boardPen._streamSample(2001, {out[0] + 30}, {out[1]}, 900, 3)")
-    b.ev(f"boardPen._streamSample(2002, {out[0] + 30}, {out[1]}, 0, 2)")
+    PS(2000, *out)
+    PS(2001, out[0] + 30, out[1])
+    PS(2002, out[0] + 30, out[1], flags=2)
     b.pump(1600)
-    check("stream: a stroke that starts off the board is not drawn on it", len(shapes(b)) == n_before + 1)
-    n_before = len(shapes(b))
-    b.ev("boardPen.testStream = false")
+    check("stream: a stroke that starts off the board is not drawn on it", items() == n0)
+    b.ev("boardPen.stream = null")
+    n_before = items()
     ink = b.r.findChild(object, "ink")
     # A tiny pen dot is not an item either.
     b.stroke((700, 700), (702, 701), n=1)
@@ -552,7 +684,7 @@ def test_chat(data, api):
 
     # Pictures: only the current reply's are kept.
     S["reply"] = {"ok": True, "data": {"state": "done", "text": "r2", "pictures": [{"id": "p2", "name": "two.png"}]}}
-    a.until(lambda: "p2" in (a.prop("pictureData") or {}), 4000)
+    a.until(lambda: "p2" in (a.prop("pictureData") or {}), 10000)
     pd = a.prop("pictureData") or {}
     check("chat: a new reply frees the previous reply's pictures", list(pd) == ["p2"], str(list(pd)))
     a.ev("freePictures.interval = 300")

@@ -97,6 +97,27 @@ So on the tablet PenInput does not use the mouse for ink:
    contact's box and more than `keepPx` from the line is left out, and a
    press near recent writing is always the pen.
 
+When the stream fails (replayed on the PC in `tools/rvapps.py`):
+
+- It drops: the stroke is held for 300 ms while PenStream reconnects (after
+  100 ms) and asks for the samples it missed (`after=N`, same agent boot);
+  the stroke goes on with nothing lost or doubled.
+- It stays away, or the agent loses the digitizer (`d 0`): the same stroke
+  goes on by mouse, starting with the buffered mouse points that join the
+  line. A press, release or cancel away from the line does not end it.
+- The mouse is used only while the stream is closed or has no digitizer; a
+  quiet stream (pen away, palm down) is not a failure. While the first
+  connection is being made, the mouse draws nothing.
+- When the stream comes back, a stroke the mouse is drawing goes on from the
+  digitizer only if it starts where the mouse is; otherwise that one ends.
+- The agent reads the pen's real state when it opens the digitizer and after
+  the kernel drops events, so a stroke never starts at a stale point.
+- The eraser end draws nothing. A pen hovering counts as near (blocking finger
+  taps) only over the area and moving more than `penSlop`.
+
+The agent and the apps speak protocol 2 (numbered samples); deploy them
+together. A new app with an old agent uses the mouse.
+
 Evidence: the agent keeps the raw pen and touch events of the last minutes;
 `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&note=why"'` writes
 them, the pen samples and strokes made from them, and the apps' own log lines
