@@ -52,6 +52,10 @@ the InkLayer's terms only if both have the same geometry.
 | `thickness`, `color`, `minStep`, `fast` | look; `fast` uses the pen waveform |
 | `keepFirstPoint` | never drop a stroke's first point (the maze's path, which starts at the circle) |
 
+Drawing cost: `items` (what is in the scene), `bake` (true: finished strokes
+become pictures), `bakeAfterMs` 400, `bakeBacklog` 600, `bakeMaxPixels`,
+`bakeTotalPixels`. See "Latency" below.
+
 ### TapArea (MouseArea)
 
 `tapped()` fires for a pen tap always, and for a finger tap only when no
@@ -135,7 +139,84 @@ again. It stays on the tablet: nothing of it goes over the link.
 - Turn it off: `ssh rm2 'touch /home/root/.config/remarkabit/no-inkrec'`
   (within 10 s; remove the file to turn it on again).
 
+## Latency: where the time goes, and what was done (25 Dec 2026)
+
+From the pen's report to its pixel in xochitl's screen buffer took 14 ms
+(median, injected pen, a nearly empty pad). reMarkable claims 21 ms for its own
+notebooks, pen to *glass*, so the two numbers are not comparable; only a slow-motion
+video of both, side by side, would settle the difference.
+
+| step | time | note |
+|---|---|---|
+| digitizer, agent, WebSocket | not measured separately before | the app now logs it per stroke |
+| waiting for the frame | 5 ms, every frame | Qt's `QPlatformWindow::requestUpdate` timer; the tablet's epaper plugin uses it as is |
+| drawing the frame | grows with the ink in the scene | see below |
+| e-ink panel | on top of the 14 ms | the panel is driven at about 85 Hz (11.8 ms a step), several steps to turn black |
+
+**The update mode is already the pen's.** `UFast` is xochitl's mode 0, which its
+framebuffer code logs as "pen update": waveform 1 (DU, two levels), with the flag that lets
+new ink start while older ink is still turning black. (Read from the OS 3.29.1 `libqsgepaper.so`
+in the backup.) The framebuffer code also has a further pen flag, probably for xochitl's own notebooks, that apps
+cannot set; it selects another pixel treatment, not another waveform. Updates are
+already limited to the changed pixels.
+
+**What was slow: ink piling up.** The renderer goes through every item of the
+scene for every frame, and each few pixels of line were an item. On this PC, pen
+chat's frame time (`tools/py tools/inkbench.py`, median ms):
+
+| points on the pad | before | now |
+|---|---|---|
+| 0 | 0.20 | 0.20 |
+| 1000 | 1.06 | 0.40 |
+| 3000 | 3.28 | 0.60 |
+| 6000 | 6.55 | 0.93 |
+
+The tablet's processor is many times slower, so there a full pad costs far more;
+how much is what `latency-test` measures. Now a finished stroke is swapped for
+one picture of the same line (`StrokeImage.qml`), 400 ms after the last lift
+and never while the pen is down. Diagram does the same with saved strokes. Only the look
+is replaced: stored points, erasing, retracting and sending are unchanged. If a
+picture cannot be drawn, the segments stay. The maze's path is one unfinished
+stroke, so it still is segments.
+
+Also: the agent sends a sample to the app before recording it, and the record's
+disk writes and the copy of the journal's lines no longer hold up the pen
+(the copy waits for a pause of 5 s, at most 90 s).
+
+Decided against:
+- **A predicted last point.** A wrong guess has to be driven back to white, which probably takes as
+  long as drawing it and can leave a ghost, and it hides rather than removes delay. To reconsider once
+  the tablet's numbers are in.
+- **A clean redraw after every lift.** It would flash, and mixing modes over fresh ink makes new ink
+  wait for the old update. Erasing still redraws cleanly.
+- **Drawing past the Qt scene** (rm2fb, or AppLoad's qtfb). rm2fb replaces the display's owner, and
+  its published support stops at 3.28; qtfb goes through the same Qt frame.
+
+### Measuring on the tablet
+
+1. Pen chat open, pad empty: `tools/py tools/rmdrive.py latency-test` (~40 s, injected pen). It prints
+   the latency on an empty pad, on a full one just written, and after a 4 s rest. Run it on the old
+   build and again after the deploy. It adds ink to the pad and taps Clear at the end.
+2. Real writing: every stroke logs a line while `debug` is on, also through `rmctl logs`:
+   `[remarkabit] pen latency ms (median/p95/max): report to app 1/3/5, wait .., draw .., total ..; N frames, M ink items`.
+   A large *draw* that grows with *ink items* is the pile-up; a large *report to app* is the agent or a busy CPU.
+3. To try without the 5 ms wait (all of xochitl, until the next reboot, then gone by itself), with
+   the usual care for restarts:
+   `ssh rm2 'mkdir -p /run/systemd/system/xochitl.service.d && printf "[Service]\nEnvironment=QT_QPA_UPDATE_IDLE_TIME=1\n" > /run/systemd/system/xochitl.service.d/50-idle.conf && systemctl daemon-reload'`,
+   then `make restart` and step 1 again. Undo: remove that file, `daemon-reload`, `make restart`. Not
+   the default: it changes the timing of the whole reMarkable interface and is untested.
+
+Sources: [AppLoad](https://github.com/asivery/rm-appload) (`xovi/template/appload.qmd`: the mode area is xochitl's own
+`ScreenModeItem`); [rM2-stuff](https://github.com/timower/rM2-stuff) (`doc/swtcon_architecture.md`, `doc/RENDERING_PIPELINE.md`: 85 Hz, the
+overlap flag; written for OS 3.23 to 3.28); [reawa](https://github.com/hoaidv/reawa/blob/main/epaper_old/RENDERING.md) (the same
+pile-up of Rectangles, found independently on 3.28); Qt 6.10 `qplatformwindow.cpp` (the 5 ms timer);
+[Android's stylus guide](https://developer.android.com/develop/ui/views/touch-and-input/stylus-input/advanced-stylus-features)
+(predicted points are never part of the final stroke); the 21 ms claim, [Macworld](https://www.macworld.com/article/3583603/remarkable-2-review.html).
+
 ## Checking it
+
+`tools/py tools/rvapps.py ink` replays writing as segments and as pictures, at
+the preview's and the tablet's scale: same stored strokes, same look.
 
 `tools/py tools/rmdrive.py palm-test` with pen chat open on the tablet writes
 a joined-up "hello" with injected pen and touch events and checks every 3 px

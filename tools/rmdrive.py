@@ -4,6 +4,7 @@
     rmdrive.py restart                 restart xochitl with xovi (make restart over USB)
     rmdrive.py shot <out.png>          save the screen
     rmdrive.py ink-test                the on-device ink test (make ink-test)
+    rmdrive.py latency-test            pen latency on an empty and on a full pad (pen chat open, pad empty; ~40 s)
 
 It injects synthetic pen and touch events with `rmprobe` (tools/rmprobe, copied
 to /home/root/rmprobe) and reads the screen from xochitl's frame buffer. An
@@ -705,6 +706,34 @@ def latency(rep, label, palm=None):
     return line
 
 
+def latency_suite():
+    """Pen to screen buffer on an empty pad, right after writing about 2000
+    points, and once the pen has rested. Works with any build of pen chat (run it before and
+    after a deploy to compare). Writes on the pad, so it refuses one with ink,
+    and taps Clear at the end. Newer builds also log where the time goes."""
+    install_probe()
+    ensure_idle()
+    rep = Report()
+    with AwakeHold():
+        if dark_share(grab(), 60, 1020, 1340, 1690, 3) > 0.0005:
+            sys.exit("rmdrive: open pen chat with an empty pad first (there is something on it)")
+        since = tablet_now()
+        latency(rep, "empty pad")
+        for row in range(6):
+            y = 1070 + 70 * row
+            pen([(120 + 10 * k, y + (22 if k % 2 else -22)) for k in range(75)])
+        out = [sh(f"{PROBE} latency 250 1550 25").strip().splitlines()[-1]]
+        time.sleep(4)
+        out.append(sh(f"{PROBE} latency 250 1610 25").strip().splitlines()[-1])
+        rep.check("pen latency, full pad, just written", "median" in out[0], out[0])
+        rep.check("pen latency, full pad, after a 4 s rest", "median" in out[1], out[1])
+        lines = [l.split("[remarkabit] ", 1)[1] for l in journal(since) if "pen latency ms" in l]
+        for l in lines:
+            print("  app: " + l)
+        tap(251, 1785)
+    return rep.ok
+
+
 def palm_suite():
     """Pen chat must be open with a tab chosen or not (the pad works either way)."""
     install_probe()
@@ -750,6 +779,8 @@ def main():
         grab().save(sys.argv[2])
     elif cmd == "palm-test":
         sys.exit(0 if palm_suite() else 1)
+    elif cmd == "latency-test":
+        sys.exit(0 if latency_suite() else 1)
     elif cmd == "ink-test":
         sys.exit(ink_test())
     else:

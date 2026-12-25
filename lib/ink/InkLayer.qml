@@ -6,6 +6,10 @@
 // by the DisplayMethodArea below. Removing ink (rollback, clear) also only
 // refreshes the pixels it covered.
 //
+// Every item costs time in every frame, so once the pen rests, finished
+// strokes are swapped one by one for a picture each (StrokeImage.qml). Only how
+// they are drawn changes: strokes() and the rest stay the same points.
+//
 // Input is not handled here: an app (or PenInput.qml) feeds points in with
 // begin()/add()/end(), so it can decide what a stroke means (maze walls,
 // handwriting, diagrams).
@@ -48,6 +52,92 @@ Item {
     property int _lastId: 0
     property int retracted: 0           // points removed by retract() so far
 
+    // Finished strokes become pictures when no stroke has been under way for
+    // bakeAfterMs, or at the next lift once bakeBacklog segments wait.
+    property bool bake: true
+    property int bakeAfterMs: 400
+    property int bakeBacklog: 600
+    property real bakeMaxPixels: 1.5e6      // a bigger stroke stays segments
+    property real bakeTotalPixels: 12e6     // all pictures together (48 MB)
+    readonly property int items: count + _doneItems   // what is in the scene
+    property int _doneItems: 0
+    property int _waiting: 0            // segments of finished strokes not yet looked at
+    property real _pixels: 0
+    property var _baking: null          // {id, pic}: the stroke whose picture is being drawn
+
+    Component { id: imageComponent; StrokeImage { visible: false } }
+    Timer { id: bakeTimer; interval: ink.bakeAfterMs; onTriggered: ink._bakeNext() }
+
+    // _done[k] is a stroke's items: its segments, or its one picture. A stroke
+    // that has been looked at (picture, or not worth one) is marked in _seen.
+    property var _seen: ({})
+    function _countItems() {
+        let n = 0, w = 0;
+        for (let k = 0; k < _done.length; k++) {
+            n += _done[k].length;
+            if (!_seen[_doneIds[k]]) w += _done[k].length;
+        }
+        _doneItems = n; _waiting = w;
+    }
+    function _bakeNext() {
+        if (!bake || _baking || !ink.visible) return;
+        if (PenState.writing()) { bakeTimer.interval = bakeAfterMs; bakeTimer.restart(); return; }
+        for (let k = 0; k < _done.length; k++) {
+            const id = _doneIds[k];
+            if (_seen[id]) continue;
+            _seen[id] = true;
+            if (_done[k].length < 4) continue;
+            const flat = [];
+            for (const p of _donePts[k]) flat.push(p.x, p.y);
+            const pic = imageComponent.createObject(canvas);
+            if (!pic.bake(flat, thickness, ink.color, Math.min(bakeMaxPixels, bakeTotalPixels - _pixels))) { pic.destroy(); continue; }
+            _baking = { id: id, pic: pic };
+            pic.statusChanged.connect(() => ink._baked(id, pic));
+            _baked(id, pic);            // in case it is ready already
+            return;
+        }
+        _countItems();
+    }
+    function _baked(id, pic) {
+        if (!_baking || _baking.pic !== pic || pic.status === Image.Loading || pic.status === Image.Null) return;
+        const k = _doneIds.indexOf(id);
+        _baking = null;
+        if (k >= 0 && pic.ready) {
+            pic.visible = true;         // the same frame shows the picture and drops the segments
+            for (const s of _done[k]) s.destroy();
+            _done[k] = [pic];
+            _pixels += pic.pixels;
+        } else {
+            if (k >= 0) console.log("[remarkabit] stroke picture failed; its segments stay");
+            pic.destroy();
+        }
+        _countItems();
+        bakeTimer.interval = 20;
+        bakeTimer.restart();
+    }
+    function _cancelBake() {
+        if (_baking) { _baking.pic.destroy(); _baking = null; }
+        bakeTimer.interval = bakeAfterMs;
+        bakeTimer.restart();
+    }
+    // Drop a finished stroke's items (and its share of the picture budget).
+    function _drop(k) {
+        for (const s of _done[k]) {
+            if (s.pixels) _pixels -= s.pixels;
+            s.destroy();
+        }
+        if (_baking && _baking.id === _doneIds[k]) _cancelBake();
+        delete _seen[_doneIds[k]];
+    }
+    // Back to segments (retract() edits them).
+    function _unbake(k) {
+        if (_done[k].length !== 1 || !_done[k][0].pixels) return;
+        _drop(k);
+        const pts = _donePts[k], segs = [_dot(pts[0].x, pts[0].y)];
+        for (let i = 1; i < pts.length; i++) segs.push(_seg(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y));
+        _done[k] = segs;
+    }
+
     Component.onCompleted: PenState.addInk(ink)
     Component.onDestruction: PenState.removeInk(ink)
 
@@ -70,12 +160,16 @@ Item {
         });
     }
 
+    function _dot(x, y) {
+        return dotComponent.createObject(canvas, {
+            x: x - thickness / 2, y: y - thickness / 2, width: thickness, height: thickness,
+            radius: thickness / 2, color: ink.color });
+    }
+
     function begin(x, y) {
         _curId = ++_lastId;
         _pts = [{ x: x, y: y, d: 0, tag: PenState.sampleId, t: Date.now() }];
-        _segs = [dotComponent.createObject(canvas, {
-            x: x - thickness / 2, y: y - thickness / 2, width: thickness, height: thickness,
-            radius: thickness / 2, color: ink.color })];
+        _segs = [_dot(x, y)];
         count = 1; length = 0; endPoint = Qt.point(x, y);
     }
 
@@ -114,6 +208,11 @@ Item {
         _doneIds.push(_curId);
         _segs = []; _pts = [];
         count = 0; length = 0; strokeCount = _done.length;
+        const n = _done[_done.length - 1].length;
+        _doneItems += n; _waiting += n;
+        // Normally in a pause; in non-stop writing, in the gap after this lift.
+        bakeTimer.interval = _waiting > bakeBacklog ? 1 : bakeAfterMs;
+        bakeTimer.restart();
     }
 
     // Remove the points that came from the pen samples in `ids` (an object used
@@ -153,11 +252,15 @@ Item {
         const cur = revise(_pts, _segs);
         removed += cur[0];
         for (let k = _donePts.length - 1; k >= 0 && k >= _donePts.length - 3; k--) {
+            if (!_donePts[k].some(bad)) continue;
+            _unbake(k);
             const r = revise(_donePts[k], _done[k]);
             removed += r[0];
             if (r[1]) { _done.splice(k, 1); _donePts.splice(k, 1); _doneIds.splice(k, 1); }
         }
         if (removed > 0) {
+            _cancelBake();
+            _countItems();
             cleanRefresh();
             retracted += removed;
             strokeCount = _done.length;
@@ -184,7 +287,7 @@ Item {
         let n = 0;
         for (let k = _doneIds.length - 1; k >= 0; k--) {
             if (!gone[_doneIds[k]]) continue;
-            for (const s of _done[k]) s.destroy();
+            _drop(k);
             _done.splice(k, 1); _donePts.splice(k, 1); _doneIds.splice(k, 1);
             n++;
         }
@@ -196,6 +299,7 @@ Item {
         }
         if (n && !quiet) cleanRefresh();
         strokeCount = _done.length;
+        _countItems();
         return n;
     }
 
@@ -224,8 +328,9 @@ Item {
     function clear(quiet) {
         if (!quiet) cleanRefresh();
         for (const s of _segs) s.destroy();
-        for (const st of _done) for (const s of st) s.destroy();
+        for (let k = 0; k < _done.length; k++) _drop(k);
         _segs = []; _pts = []; _done = []; _donePts = []; _doneIds = [];
+        _seen = {}; _doneItems = 0; _waiting = 0; _pixels = 0;
         count = 0; length = 0; strokeCount = 0;
     }
 

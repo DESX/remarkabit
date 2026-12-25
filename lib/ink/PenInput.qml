@@ -108,6 +108,38 @@ MouseArea {
     property real _hovX: -1e9
     property real _hovY: -1e9
 
+    // ---- where the time goes (only while debug) ----------------------------------
+    // Per frame of a stroke, in ms: from the digitizer's report to here (the
+    // agent and the socket), waiting for the frame to start, and drawing it (up
+    // to its pixels handed to the screen driver). The panel's own time comes on
+    // top. One line per stroke in the journal; pure bookkeeping, no effect on ink.
+    property var _lat: null
+    function _latSample(t) {
+        const now = Date.now();
+        if (_lat.arrive.length < 2000) _lat.arrive.push(now - t);
+        if (!_lat.t) { _lat.t = t; _lat.at = now; }
+    }
+    Connections {
+        target: pen._lat ? pen.Window.window : null
+        ignoreUnknownSignals: true
+        function onAfterAnimating() { if (pen._lat && pen._lat.t) pen._lat.frame = Date.now(); }
+        function onFrameSwapped() {
+            const l = pen._lat;
+            if (!l || !l.t || !l.frame) return;
+            const now = Date.now();
+            l.wait.push(l.frame - l.at); l.draw.push(now - l.frame); l.all.push(now - l.t);
+            l.t = 0; l.frame = 0;
+        }
+    }
+    function _latReport() {
+        const l = _lat;
+        _lat = null;
+        if (!l || l.all.length < 5) return;
+        const s = a => { a.sort((x, y) => x - y); return a[a.length >> 1] + "/" + a[Math.floor(a.length * 0.95)] + "/" + a[a.length - 1]; };
+        console.log("[remarkabit] pen latency ms (median/p95/max): report to app " + s(l.arrive) + ", wait " + s(l.wait) +
+                    ", draw " + s(l.draw) + ", total " + s(l.all) + "; " + l.all.length + " frames, " + PenState.items() + " ink items");
+    }
+
     function _streamSample(t, sx, sy, p, flags) {
         const tip = (flags & 1) !== 0;
         const q = pen.mapFromItem(null, sx, sy);
@@ -136,7 +168,11 @@ MouseArea {
             moves = 0;
             rejected = 0;
             _seen();
-            if (debug) console.log("[remarkabit] pen down " + Math.round(q.x) + "," + Math.round(q.y) + " (digitizer)");
+            if (debug) {
+                console.log("[remarkabit] pen down " + Math.round(q.x) + "," + Math.round(q.y) + " (digitizer)");
+                _lat = { t: 0, at: 0, frame: 0, arrive: [], wait: [], draw: [], all: [] };
+                _latSample(t);
+            }
             _deliver(true, q.x, q.y);
             return;
         }
@@ -167,6 +203,7 @@ MouseArea {
         if (_sDown) {
             _sSamples++;
             moves++;
+            if (_lat) _latSample(t);
             _deliver(false, q.x, q.y);
         }
     }
@@ -178,6 +215,7 @@ MouseArea {
         if (debug) console.log("[remarkabit] pen up (" + how + ", digitizer): " + _sSamples +
                                " samples from the digitizer, all inked; " + _sMouse + " Qt mouse moves meanwhile");
         pen.up();
+        _latReport();
     }
 
     // The stroke is ours: it starts inside this area, which is visible, and no
@@ -226,6 +264,7 @@ MouseArea {
         let c = _contacts[tp.pointId];
         if (!c) { c = { t0: now }; _contacts[tp.pointId] = c; }
         c.x = tp.x; c.y = tp.y; c.r = r; c.seen = now;
+        if (what === "move" && c.live) return;      // a resting palm reports many moves a second
         c.live = what === "down" || what === "move";
         c.until = c.live ? 0 : now + lingerMs;
         _ncontacts = Object.keys(_contacts).length;

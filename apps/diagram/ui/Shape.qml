@@ -3,6 +3,8 @@
 // only repaints the item itself.
 import QtQuick
 import "Geo.js" as Geo
+import "ink"
+import "ink/PenState.js" as PenState
 
 Item {
     id: shape
@@ -29,9 +31,34 @@ Item {
     width: bb.w
     height: bb.h
 
+    // A drawn stroke, once saved and the pen rests, is one picture instead of an
+    // item per segment: every item in the scene slows every frame of new ink
+    // (lib/ink/StrokeImage.qml).
+    readonly property bool pictured: strokePic.of === segs && strokePic.ready && !pending
+    onSegsChanged: picTimer.restart()
+    onPendingChanged: picTimer.restart()
+    Component.onCompleted: picTimer.restart()
+    Timer {
+        id: picTimer
+        interval: 500
+        onTriggered: {
+            if (shape.pending || shape.it.kind !== "stroke" || shape.it.dash || shape.segs.length < 4 || strokePic.of === shape.segs) return;
+            if (PenState.writing()) { restart(); return; }
+            const s = shape.segs, flat = [s[0][0] - shape.bb.x, s[0][1] - shape.bb.y];
+            for (const q of s) flat.push(q[2] - shape.bb.x, q[3] - shape.bb.y);
+            strokePic.of = null;
+            if (strokePic.bake(flat, shape.lw, "black", 1e6)) strokePic.of = s;
+        }
+    }
+    StrokeImage {
+        id: strokePic
+        property var of: null           // the segments it shows
+        visible: shape.pictured
+    }
+
     // strokes, lines, ellipses
     Repeater {
-        model: shape.segs
+        model: shape.pictured ? [] : shape.segs
         Rectangle {
             required property var modelData
             readonly property real len: Math.sqrt((modelData[2] - modelData[0]) * (modelData[2] - modelData[0]) +
