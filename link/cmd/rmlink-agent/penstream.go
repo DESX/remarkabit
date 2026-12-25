@@ -93,7 +93,14 @@ type penDecoder struct {
 	lastX, lastY, lastP int32
 	lastFlags           int
 	started             bool
+	// After SYN_DROPPED the kernel has thrown events away: ignore the rest
+	// up to the next SYN_REPORT, then read the real state from the device
+	// (resync), so a lost tip-up cannot leave a stroke drawing in the air.
+	dropped bool
+	resync  func(d *penDecoder)
 }
+
+const synDropped = 3
 
 func newPenDecoder(maxX, maxY int32) *penDecoder {
 	if maxX <= 0 {
@@ -118,6 +125,9 @@ func (s penSample) line() string {
 
 // feed takes one event; at a report's end it returns the sample if anything changed.
 func (d *penDecoder) feed(e rawEvent) (penSample, bool) {
+	if d.dropped && e.Typ != evSyn {
+		return penSample{}, false
+	}
 	switch e.Typ {
 	case evKey:
 		switch e.Code {
@@ -139,8 +149,18 @@ func (d *penDecoder) feed(e rawEvent) (penSample, bool) {
 			d.p = e.Val
 		}
 	case evSyn:
+		if e.Code == synDropped {
+			d.dropped = true
+			return penSample{}, false
+		}
 		if e.Code != 0 {
 			return penSample{}, false
+		}
+		if d.dropped {
+			d.dropped = false
+			if d.resync != nil {
+				d.resync(d)
+			}
 		}
 		tip := d.tip || !d.sawTouchKey && d.p > 0
 		flags := 0
@@ -177,6 +197,47 @@ func absMax(f *os.File, axis uint) int32 {
 		return 0
 	}
 	return info[2]
+}
+
+// absValue is an axis's current value (EVIOCGABS), ok false on error.
+func absValue(f *os.File, axis uint) (int32, bool) {
+	var info [6]int32
+	req := uintptr(2<<30) | unsafe.Sizeof(info)<<16 | uintptr('E')<<8 | uintptr(0x40+axis)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), req, uintptr(unsafe.Pointer(&info[0]))); errno != 0 {
+		return 0, false
+	}
+	return info[0], true
+}
+
+// keysDown reads which keys are down (EVIOCGKEY).
+func keysDown(f *os.File) ([96]byte, bool) {
+	var bits [96]byte
+	req := uintptr(2<<30) | uintptr(len(bits))<<16 | uintptr('E')<<8 | 0x18
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), req, uintptr(unsafe.Pointer(&bits[0]))); errno != 0 {
+		return bits, false
+	}
+	return bits, true
+}
+
+func resyncFrom(f *os.File) func(d *penDecoder) {
+	return func(d *penDecoder) {
+		if bits, ok := keysDown(f); ok {
+			on := func(k int) bool { return bits[k/8]&(1<<(k%8)) != 0 }
+			d.tip, d.near, d.rubber = on(btnTouch), on(btnToolPen) || on(btnToolRubber), on(btnToolRubber)
+		} else {
+			d.tip = false // when in doubt, the tip is up: never ink the air
+		}
+		if v, ok := absValue(f, absX); ok {
+			d.x = v
+		}
+		if v, ok := absValue(f, absY); ok {
+			d.y = v
+		}
+		if v, ok := absValue(f, absPressure); ok {
+			d.p = v
+		}
+		log.Printf("ink: pen events dropped by the kernel; resynced (tip %v)", d.tip)
+	}
 }
 
 // penHub hands every sample to every connected app.
@@ -324,7 +385,7 @@ func decodeRaw(r io.Reader, dev uint8, f func(rawEvent)) error {
 func startInk(penPath, touchPath string) {
 	if penPath != "" {
 		var dec *penDecoder
-		go readRaw(penPath, 1, func(f *os.File) { dec = newPenDecoder(absMax(f, absX), absMax(f, absY)) }, func(e rawEvent) {
+		go readRaw(penPath, 1, func(f *os.File) { dec = newPenDecoder(absMax(f, absX), absMax(f, absY)); dec.resync = resyncFrom(f) }, func(e rawEvent) {
 			inkRing.add(e)
 			if s, ok := dec.feed(e); ok {
 				pens.send(s.line())

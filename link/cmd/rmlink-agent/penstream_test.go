@@ -92,3 +92,20 @@ func TestRingKeepsNewest(t *testing.T) {
 		t.Error("since")
 	}
 }
+
+func TestPenDecoderResyncsAfterDrop(t *testing.T) {
+	d := newPenDecoder(20966, 15725)
+	d.resync = func(d *penDecoder) { d.tip = false; d.p = 0 } // the device says: tip up
+	for _, e := range []rawEvent{pev(evKey, btnToolPen, 1), pev(evKey, btnTouch, 1), pev(evAbs, absPressure, 900), pev(evSyn, 0, 0)} {
+		d.feed(e)
+	}
+	// The tip-up was in what the kernel dropped.
+	d.feed(pev(evSyn, synDropped, 0))
+	if _, ok := d.feed(pev(evAbs, absX, 5000)); ok {
+		t.Fatal("an event after a drop made a sample")
+	}
+	s, ok := d.feed(pev(evSyn, 0, 0))
+	if !ok || s.Flags&1 != 0 {
+		t.Errorf("after the resync the tip should be up: %+v %v", s, ok)
+	}
+}

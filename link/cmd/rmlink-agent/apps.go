@@ -44,8 +44,8 @@ func currentLink() *wire.Conn { linkMu.Lock(); defer linkMu.Unlock(); return lin
 
 func serveApps(addr string) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/pen", servePen)         // the pen straight from the digitizer (penstream.go)
-	mux.HandleFunc("/inklog", serveInkLog)   // raw pen and touch events, for evidence
+	mux.HandleFunc("/pen", servePen)       // the pen straight from the digitizer (penstream.go)
+	mux.HandleFunc("/inklog", serveInkLog) // raw pen and touch events, for evidence
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
