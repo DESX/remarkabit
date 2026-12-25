@@ -16,6 +16,7 @@ Image {
     id: pic
     property bool ready: status === Image.Ready
     property real pixels: 0             // its size in screen pixels (memory: 4 bytes each)
+    property real wanted: 0             // the size bake() last found, also when it said no
     cache: false
     asynchronous: true
     fillMode: Image.Stretch
@@ -24,6 +25,7 @@ Image {
     // pts: [x0, y0, x1, y1, ...] in the parent's coordinates. Returns false if
     // this stroke should stay as segments (over maxPixels, or an odd transform).
     function bake(pts, thickness, color, maxPixels) {
+        wanted = 0;
         const p = pic.parent;
         if (!p || pts.length < 4) return false;
         const o = p.mapToItem(null, 0, 0), u = p.mapToItem(null, 1000, 0), v = p.mapToItem(null, 0, 1000);
@@ -38,7 +40,8 @@ Image {
         const r = thickness / 2 + 1 / s;
         const X = Math.floor(o.x + (x0 - r) * s), Y = Math.floor(o.y + (y0 - r) * s);
         const w = Math.ceil(o.x + (x1 + r) * s) - X, h = Math.ceil(o.y + (y1 + r) * s) - Y;
-        if (w * h > maxPixels) return false;
+        wanted = w * h;
+        if (wanted > maxPixels) return false;
         const d = [];
         for (let i = 0; i + 1 < pts.length; i += 2)
             d.push((i ? "L" : "M") + (o.x + pts[i] * s - X).toFixed(2) + " " + (o.y + pts[i + 1] * s - Y).toFixed(2));

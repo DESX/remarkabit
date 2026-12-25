@@ -80,7 +80,8 @@ Item {
         _doneItems = n; _waiting = w;
     }
     function _bakeNext() {
-        if (!bake || _baking || !ink.visible) return;
+        if (_baking) { _baked(_baking.id, _baking.pic); return; }   // it waited for the lift
+        if (!bake || !ink.visible) return;
         if (PenState.writing()) { bakeTimer.interval = bakeAfterMs; bakeTimer.restart(); return; }
         for (let k = 0; k < _done.length; k++) {
             const id = _doneIds[k];
@@ -100,6 +101,8 @@ Item {
     }
     function _baked(id, pic) {
         if (!_baking || _baking.pic !== pic || pic.status === Image.Loading || pic.status === Image.Null) return;
+        // The pen came down while the picture was being drawn: swap after the lift.
+        if (PenState.writing()) { bakeTimer.interval = bakeAfterMs; bakeTimer.restart(); return; }
         const k = _doneIds.indexOf(id);
         _baking = null;
         if (k >= 0 && pic.ready) {
@@ -116,7 +119,7 @@ Item {
         bakeTimer.restart();
     }
     function _cancelBake() {
-        if (_baking) { _baking.pic.destroy(); _baking = null; }
+        if (_baking) { delete _seen[_baking.id]; _baking.pic.destroy(); _baking = null; }
         bakeTimer.interval = bakeAfterMs;
         bakeTimer.restart();
     }

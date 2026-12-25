@@ -72,6 +72,9 @@ Rectangle {
     QtObject {
         id: boardWorld
         property int rev: 0
+        // The strokes' pictures, all together (Shape.qml): 12e6 px are 48 MB.
+        property real picturePixels: 0
+        property real pictureLimit: 12e6
         function find(id) {
             for (let i = 0; i < items.count; i++) {
                 if (items.get(i).iid !== id) continue;

@@ -180,7 +180,9 @@ chat's frame time (`tools/py tools/inkbench.py`, median ms):
 The tablet's processor is many times slower, so there a full pad costs far more;
 how much is what `latency-test` measures. Now a finished stroke is swapped for
 one picture of the same line (`StrokeImage.qml`), 400 ms after the last lift
-and never while the pen is down. Diagram does the same with saved strokes. Only the look
+and never while the pen is down (a picture that is ready by then waits for the lift). Diagram
+does the same with saved strokes; its board's pictures share one limit of 12e6 px (48 MB,
+`boardWorld.pictureLimit`), and strokes without room stay segments until there is. Only the look
 is replaced: stored points, erasing, retracting and sending are unchanged. If a
 picture cannot be drawn, the segments stay. The maze's path is one unfinished
 stroke, so it still is segments.

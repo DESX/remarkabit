@@ -1,7 +1,7 @@
 """Pen chat, Diagram, Review and Maze against a fake link API that can fail, drop or
 delay calls: checks that nothing written or drawn is lost or sent twice.
 
-    tools/py tools/rvapps.py [diagram|pen|chat|review|ink|maze|all]     (default all)
+    tools/py tools/rvapps.py [diagram|pictures|pen|chat|review|ink|maze|all]     (default all)
 
 Each app runs headless (the desktop preview's Qt setup, tools/preview.py) in
 its own process with a throwaway data folder. The fake API answers chat.* and
@@ -12,6 +12,7 @@ ok false), "drop" (do it, then answer an error: a lost answer) or be slow. Print
 """
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -384,6 +385,61 @@ def test_diagram(data, api):
     b.close()
 
 
+def test_pictures(data, api):
+    """The strokes' pictures share one pixel budget: taken when drawn, given back
+    when a stroke is redrawn or deleted; strokes without room stay segments."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    def big(n, w=900):
+        pts = []
+        for k in range(151):        # a wave: Qt takes a second for a big zigzag's corners
+            pts += [20 + n * 5 + w * k / 150, 20 + n * 5 + w * (1 + math.sin(k / 10)) / 2]
+        return {"id": f"b{n}", "by": "user", "kind": "stroke", "w": 5, "pts": pts}
+    S["doc"]["items"] = [big(n) for n in range(20)]
+    a = App("diagram", data, api)
+    a.ev("watch()")
+    used = lambda: a.ev("boardWorld.picturePixels")
+    pictured = lambda: [s for s in shapes(a) if s.property("pictured")]
+    def pump(ms):           # processEvents alone never deletes destroyed items
+        a.pump(ms)
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        a.pump(50)
+    def pics():             # the pixels really held by pictures, shown or not
+        t = 0
+        for s in shapes(a):
+            for c in s.childItems():
+                if c.metaObject().className().startswith("StrokeImage") and c.property("source").toString():
+                    t += c.property("pixels")
+        return t
+    def full(n):
+        a.until(lambda: len(pictured()) == n, 6000)
+        pump(800)
+        return len(pictured()) == n and used() == pics() and used() <= 12e6
+    say = lambda: f"{len(pictured())} of {len(shapes(a))} pictured, {used():.0f} px counted, {pics():.0f} held"
+    ok = full(14)
+    check("pictures: 20 large strokes stop at the shared limit, the rest stay segments", ok and len(shapes(a)) == 20, say())
+    def edit(f):
+        f(S["doc"]["items"])
+        S["rev"] += 1
+        a.ev("watch()")
+        pump(600)
+    edit(lambda its: its.__delitem__(slice(0, 4)))
+    ok = full(14)
+    check("pictures: deleted strokes give their share back, waiting ones take it", ok and len(shapes(a)) == 16, say())
+    edit(lambda its: its.__delitem__(slice(0, 6)))
+    ok = full(10)
+    check("pictures: with room for all, all are pictures", ok and len(shapes(a)) == 10, say())
+    before = used()
+    def redraw(its):
+        for i, it in enumerate(its):
+            its[i] = dict(big(i, 450), id=it["id"])
+    edit(redraw)
+    ok = full(10)
+    check("pictures: redrawn strokes swap their share for the new size", ok and used() < before / 3, say())
+    edit(lambda its: its.clear())
+    pump(500)
+    check("pictures: an empty board holds nothing", used() == 0 and not shapes(a), say())
+
+
 # ---- the pen stream (on Diagram's board) ----------------------------------------------------
 def test_pen(data, api):
     b = App("diagram", data, api)
@@ -485,6 +541,22 @@ def test_pen(data, api):
     b.until(lambda: sh.property("pictured"), 2000)
     check("diagram: a saved stroke is one picture, an unsaved one is segments",
           nseg > 20 and was is True and grey is False and sh.property("pictured") is True, f"{nseg} segments, {was} {grey}")
+
+    # The pen lands while the picture is being drawn: it waits for the lift.
+    sh.setProperty("json", sh.property("json").replace('"pts":', '"was":1,"pts":'))
+    b.ev("boardPen._down = true")
+    b.pump(900)
+    not_begun = sh.property("canPicture")
+    b.ev("boardPen._down = false")
+    sh.metaObject().invokeMethod(sh, "bakeNow")
+    b.ev("boardPen._down = true")
+    b.until(lambda: sh.property("canPicture"), 3000)
+    b.pump(700)
+    held = sh.property("canPicture"), sh.property("pictured")
+    b.ev("boardPen._down = false")
+    b.until(lambda: sh.property("pictured"), 2000)
+    check("diagram: the pen lands while a picture is drawn: swapped only after the lift",
+          not_begun is False and held == (True, False) and sh.property("pictured") is True, f"{not_begun} {held} {sh.property('pictured')}")
 
     # 2. The agent loses the digitizer mid-stroke ('d 0'): the same stroke goes on by mouse.
     n0 = items()
@@ -1207,6 +1279,23 @@ def test_ink(data, api):
     sample(*words[1][-1], 2)
     a.ev("ink._bakeNext()")
     under_way = a.ev("!!ink._baking")
+    # The pen lands while the picture is being drawn: it waits for the lift.
+    sample(300, 300, 11)
+    a.until(lambda: a.ev("!ink._baking || ink._baking.pic.ready"), 3000)
+    a.pump(900)
+    for k in range(1, 20):
+        sample(300 + 5 * k, 300, 3)
+    held = a.ev("ink.items"), a.ev("!!ink._baking && ink._baking.pic.ready"), a.ev("!!ink._baking && ink._baking.pic.visible")
+    sample(395, 300, 2)
+    settle()
+    check("ink: the pen lands while a picture is drawn: swapped only after the lift",
+          under_way and held == (140, True, False) and a.ev("ink.items") == 3 and len(json.loads(strokes())) == 3,
+          f"{held} while down, {a.ev('ink.items')} items after")
+    a.ev("ink.clear(true)")
+    a.ev("ink.bake = false")
+    write([words[0]])
+    a.ev("ink.bake = true; ink._bakeNext()")
+    under_way = a.ev("!!ink._baking")
     a.ev("ink.clear(true)")
     pump(700)
     check("ink: cleared while its picture is drawn: nothing comes back", under_way and a.ev("ink.items") == 0 and len(kids(pad)) == 0, f"{len(kids(pad))} items left")
@@ -1702,7 +1791,7 @@ def run_one(name):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
     api = serve()
-    {"diagram": test_diagram, "pen": test_pen, "chat": test_chat, "ink": test_ink,
+    {"diagram": test_diagram, "pictures": test_pictures, "pen": test_pen, "chat": test_chat, "ink": test_ink,
      "review": lambda d, a: (test_review(d, a), test_review_more(d, a)), "maze": test_maze}[name](data, api)
     import preview as P
     warns = [w for w in P.problems]
@@ -1717,6 +1806,6 @@ if __name__ == "__main__":
         run_one(which)
     # One after another: side by side, a loaded machine makes timing checks flaky.
     bad = 0
-    for n in ("diagram", "pen", "chat", "review", "ink", "maze"):
+    for n in ("diagram", "pictures", "pen", "chat", "review", "ink", "maze"):
         bad |= subprocess.run([sys.executable, "-I", os.path.abspath(__file__), n]).returncode
     sys.exit(1 if bad else 0)

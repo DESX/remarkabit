@@ -34,26 +34,63 @@ Item {
     // A drawn stroke, once saved and the pen rests, is one picture instead of an
     // item per segment: every item in the scene slows every frame of new ink
     // (lib/ink/StrokeImage.qml).
-    readonly property bool pictured: strokePic.of === segs && strokePic.ready && !pending
-    onSegsChanged: picTimer.restart()
+    // Swapped in only while the pen is up; back to segments at once when needed.
+    // The board's shapes share one pixel budget (world.picturePixels): a picture
+    // takes its share when it is drawn and gives it back when the stroke is
+    // redrawn or deleted. A stroke with no room stays segments until there is.
+    readonly property bool pictured: canPicture && _settled
+    readonly property bool canPicture: strokePic.of === segs && strokePic.ready && !pending
+    property bool _settled: false
+    property real _share: 0             // px taken from the budget
+    property real _wants: 0             // px it had no room for
+    readonly property real _room: world ? world.pictureLimit - world.picturePixels : 0
+    on_RoomChanged: if (_wants > 0 && _wants <= _room) picTimer.restart()
+    onCanPictureChanged: {
+        if (!canPicture) _settled = false;
+        else if (PenState.writing()) picTimer.restart();
+        else _settled = true;
+    }
+    onSegsChanged: { dropPicture(); picTimer.restart(); }
     onPendingChanged: picTimer.restart()
     Component.onCompleted: picTimer.restart()
+    Component.onDestruction: giveBack()
+    function giveBack() {
+        const n = _share;
+        _share = 0;
+        if (n && world) world.picturePixels -= n;
+    }
+    function dropPicture() {
+        strokePic.of = null;
+        strokePic.source = "";          // frees its memory
+        _wants = 0;
+        giveBack();
+    }
     Timer {
         id: picTimer
         interval: 500
-        onTriggered: {
-            if (shape.pending || shape.it.kind !== "stroke" || shape.it.dash || shape.segs.length < 4 || strokePic.of === shape.segs) return;
-            if (PenState.writing()) { restart(); return; }
-            const s = shape.segs, flat = [s[0][0] - shape.bb.x, s[0][1] - shape.bb.y];
-            for (const q of s) flat.push(q[2] - shape.bb.x, q[3] - shape.bb.y);
-            strokePic.of = null;
-            if (strokePic.bake(flat, shape.lw, "black", 1e6)) strokePic.of = s;
+        onTriggered: shape.bakeNow()
+    }
+    function bakeNow() {
+        if (shape.pending || shape.it.kind !== "stroke" || shape.it.dash || shape.segs.length < 4 || !shape.world) return;
+        if (PenState.writing()) { picTimer.restart(); return; }
+        if (strokePic.of === shape.segs) { shape._settled = shape.canPicture; return; }
+        const s = shape.segs, flat = [s[0][0] - shape.bb.x, s[0][1] - shape.bb.y];
+        for (const q of s) flat.push(q[2] - shape.bb.x, q[3] - shape.bb.y);
+        const most = 1e6;           // a bigger stroke always stays segments
+        shape._wants = 0;
+        if (strokePic.bake(flat, shape.lw, "black", Math.min(most, shape._room))) {
+            shape._share = strokePic.pixels;
+            shape.world.picturePixels += shape._share;
+            strokePic.of = s;
+        } else if (strokePic.wanted <= most) {
+            shape._wants = strokePic.wanted;
         }
     }
     StrokeImage {
         id: strokePic
         property var of: null           // the segments it shows
         visible: shape.pictured
+        onStatusChanged: if (status === Image.Error) shape.giveBack()   // the segments stay
     }
 
     // strokes, lines, ellipses
