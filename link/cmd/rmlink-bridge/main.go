@@ -357,6 +357,8 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8895", "public listener (the tunnel's origin)")
 	keyDir := flag.String("keys", filepath.Join(cfg, "keys"), "directory of accepted *.key files")
 	sock := flag.String("control", filepath.Join(cfg, "bridge.sock"), "local control socket")
+	flag.StringVar(&reviewDir, "reviews", reviewDir, "directory of reviews (*.md) for the review sheet")
+	flag.StringVar(&decisionDir, "decisions", decisionDir, "directory the review sheet's decisions are written to")
 	flag.Parse()
 
 	b := &bridge{keyDir: *keyDir, pending: map[string]chan wire.Msg{}, changed: make(chan struct{})}

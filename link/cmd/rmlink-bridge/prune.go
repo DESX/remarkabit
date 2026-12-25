@@ -2,7 +2,7 @@ package main
 
 // Old files the bridge keeps are deleted once a day (review finding 15):
 // handwriting images and drawings after 30 days, converted pictures after
-// 7 days, archived diagrams beyond the newest 100.
+// 7 days, archived diagrams beyond the newest 100, copies of reviews after 180 days.
 
 import (
 	"log"
@@ -25,6 +25,7 @@ func pruneRules() []pruneRule {
 		{filepath.Join(chatDir, "drawings", "*"), 30 * day, 0},
 		{filepath.Join(chatDir, "pictures", "*"), 7 * day, 0},
 		{filepath.Join(diagramDir(), "archive", "*"), 0, 100},
+		{filepath.Join(sheetDir(), "*.json"), 180 * day, 0},
 	}
 }
 

@@ -47,6 +47,13 @@ Draw a diagram together with an agent.
   connect them") and tap **Ask**. The agent sees your note and the diagram, and its changes appear
   on the board when it is done; its reply shows under the board (tap it to read all of it).
 
+### Review
+Decide on an agent's numbered findings by pen (`docs/review-sheet.md`).
+- Tap a review. Each finding has a wide margin: a tick means do it, a cross drop it, a circle ask me; or
+  write a short note. **Wipe** clears one finding's ink; ◀ ▶ turn the pages.
+- Tap **Done** to see what was understood, tap to correct it, then **Send**. The PC writes one line per
+  finding to a file; nothing is carried out because of it.
+
 ## Back to the normal reMarkable interface
 - **Leave an app**: its Close button. The reMarkable's own screens are unchanged; AppLoad is only an
   extra entry in the sidebar.
@@ -98,8 +105,8 @@ points plus mouse moves that look like the pen's; use `lib/ink` (PenInput, InkLa
 in `lib/ink/README.md`), which tells them apart. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
 
 Before deploying, `make preview APP=<app>` renders the app headless and fails on QML warnings;
-`tools/py tools/rvapps.py` runs the apps against a PC that fails, refuses or loses answers;
-`cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
+`tools/py tools/rvapps.py` drives pen chat, Diagram, Review and Maze headless against a fake link that fails,
+refuses or loses answers; `cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
 palm-test` checks pen and palm on the tablet (pen chat open); `python3 tools/soak.py 30` runs pen chat
 and Diagram for 30 minutes against a local bridge (memory, polling cost; writes `build/soak.json`).
 The bridge and tablet agent are rebuilt and restarted with `make link-install` (also re-provisions
@@ -192,7 +199,7 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
   reorder or replay messages. A valid header alone cannot take over the connection: the client must
   send a sealed hello first.
 - Commands are a fixed set: ping, status, deploy (safe tar extraction), restart, logs, set_key. There is no remote shell.
-  The tablet can call the bridge only with `app.chat.*` (pen chat) and `app.diagram.*` (Diagram).
+  The tablet can call the bridge only with `app.chat.*` (pen chat), `app.diagram.*` (Diagram) and `app.review.*` (Review).
 - Rotation: `make rotate-key` makes a new key, sends it over the encrypted link, waits for the tablet to
   reconnect with it, then deletes the old key. No USB needed. `scripts/link-provision.sh` (USB) re-pushes the key and agent.
 - Lost tablet: `rmctl revoke` stops accepting every key at once and closes the connection, online or
