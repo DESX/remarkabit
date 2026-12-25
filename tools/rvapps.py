@@ -1,7 +1,7 @@
 """Pen chat, Diagram, Review and Maze against a fake link API that can fail, drop or
 delay calls: checks that nothing written or drawn is lost or sent twice.
 
-    tools/py tools/rvapps.py [diagram|chat|review|maze|all]     (default all)
+    tools/py tools/rvapps.py [diagram|pen|chat|review|maze|all]     (default all)
 
 Each app runs headless (the desktop preview's Qt setup, tools/preview.py) in
 its own process with a throwaway data folder. The fake API answers chat.* and
@@ -10,6 +10,7 @@ answered with the remembered result and applied only once), and per call can
 "fail" (the link is down: 503, do nothing), "refuse" (the PC says no: 200 with
 ok false), "drop" (do it, then answer an error: a lost answer) or be slow. Prints one line per check and exits 1 if any failed.
 """
+import fcntl
 import json
 import os
 import subprocess
@@ -23,12 +24,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 failed = []
+drawn = []             # "down", "move", "up" as the board's PenInput emits them
 
 
 def check(what, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + what + (f"   [{detail}]" if detail else ""), flush=True)
     if not ok:
         failed.append(what)
+    if what.startswith("stream:") and drawn:
+        # What PenInput gave the app since the last stream check: compare these lines between two versions.
+        print(f"     drawn: {sum(1 for d in drawn if d != 'up')} samples in {drawn.count('down')} strokes", flush=True)
+        drawn.clear()
 
 
 # ---- the fake API -------------------------------------------------------------------
@@ -153,9 +159,12 @@ class App:
         import preview as P
         self.P, self.name, self.data, self.api = P, name, data, api
         if not getattr(App, "app", None):
-            subprocess.run([os.path.join(HERE, "..", "scripts", "build-app.sh"), name], check=True,
-                           stdout=subprocess.DEVNULL)
-            QResource.registerResource(os.path.join(HERE, "..", "build", name, "resources.rcc"))
+            os.makedirs(os.path.join(HERE, "..", "build"), exist_ok=True)
+            with open(os.path.join(HERE, "..", "build", ".rvapps.lock"), "w") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)      # the parts may run side by side
+                subprocess.run([os.path.join(HERE, "..", "scripts", "build-app.sh"), name], check=True,
+                               stdout=subprocess.DEVNULL)
+                QResource.registerResource(os.path.join(HERE, "..", "build", name, "resources.rcc"))
             P.qInstallMessageHandler(P.on_message)
             App.app = QGuiApplication([])
         self.v = QQuickView()
@@ -366,6 +375,20 @@ def test_diagram(data, api):
     check("diagram: following the diagram resumes after errors", len(calls("diagram.get", n0)) >= 1,
           b.prop("status"))
 
+    # A tiny pen dot is not an item either.
+    ink = b.r.findChild(object, "ink")
+    n_before = len(shapes(b))
+    b.stroke((700, 700), (702, 701), n=1)
+    b.pump(1500)
+    check("diagram: a 2 px dot does not become an item", len(shapes(b)) == n_before and ink.property("strokeCount") == 0)
+    b.close()
+
+
+# ---- the pen stream (on Diagram's board) ----------------------------------------------------
+def test_pen(data, api):
+    b = App("diagram", data, api)
+    b.pump(500)
+
     # The pen from the digitizer: the real PenStream.qml over a stand-in
     # QtWebSockets (tools/preview/QtWebSockets); the test plays the agent.
     from PySide6.QtCore import QEvent
@@ -420,6 +443,12 @@ def test_diagram(data, api):
         if mouse:
             M(QEvent.MouseButtonRelease, *sp[-1])
         b.pump(1600)
+    from PySide6.QtCore import QObject, SIGNAL
+    board_pen = b.ev("boardPen")
+    on = [lambda x, y: drawn.append("down"), lambda x, y: drawn.append("move"), lambda: drawn.append("up")]
+    QObject.connect(board_pen, SIGNAL("down(double,double)"), on[0])
+    QObject.connect(board_pen, SIGNAL("move(double,double)"), on[1])
+    QObject.connect(board_pen, SIGNAL("up()"), on[2])
     hello()
     b.pump(50)
     ink = b.r.findChild(object, "ink")
@@ -620,6 +649,92 @@ def test_diagram(data, api):
     b.pump(2000)
     check("stream: after a slow stroke and a lift, finger taps work again", b.ev("boardPen.penNear") is False)
 
+    # 14. The stream comes back mid-stroke while the mouse lags behind the pen: the rest is drawn.
+    # 105 px behind: one stroke. 300 px behind, or 105 px but the mouse is at a palm: a stroke of its own.
+    line = [scene(300 + 3 * k, 1100) for k in range(200)]
+    def contact(what):
+        b.ev(f"boardPen._contact({{pointId: 500, x: 327, y: 1100, area: {{width: 90, height: 90}}}}, '{what}')")
+    for lag, at_palm, want in ((35, False, 1), (100, False, 2), (35, True, 2)):
+        drop()
+        b.pump(150)
+        d0 = len(S["doc"]["items"])
+        M(QEvent.MouseButtonPress, *line[0])
+        for x, y in line[1:10]:
+            M(QEvent.MouseMove, x, y)
+        if at_palm:
+            contact("down")
+        hello()
+        for k in range(9 + lag, 200):
+            PS(k, *line[k], 3)
+            M(QEvent.MouseMove, *line[k - lag])
+        lift(line, mouse=True)
+        if at_palm:
+            contact("up")
+            b.pump(350)
+        st = strokes_since(d0)
+        n, all_n = sum(1 for d in drawn if d != "up"), 10 + 200 - 9 - lag
+        check(f"stream: back mid-stroke with the mouse {3 * lag} px behind{' at a palm' if at_palm else ''}, the rest is drawn",
+              n == all_n and any(max(x["pts"][0::2]) > 890 for x in st) and len(st) == want,
+              f"{n} of {all_n} samples, {len(st)} strokes")
+    line = line[:130]
+
+    # 15. The same with the mouse so late that its press comes after the stream is back.
+    drop()
+    b.pump(150)
+    d0 = len(S["doc"]["items"])
+    hello()
+    for k in range(5, 12):
+        PS(k, *line[k], 3)
+    M(QEvent.MouseButtonPress, *line[0])
+    for k in range(12, 130):
+        PS(k, *line[k], 3)
+        M(QEvent.MouseMove, *line[k - 11])
+    lift(line, mouse=True)
+    st = strokes_since(d0)
+    n = sum(1 for d in drawn if d != "up")
+    check("stream: back mid-stroke before the mouse's press arrives, the stroke is drawn as one",
+          n == 1 + 118 and len(st) == 1, f"{n} of 119 samples, {len(st)} strokes")
+
+    # 16. The same late press, but it is a palm's, and the pen's stroke began off the board
+    # with the stream live: the board draws nothing.
+    n0 = items()
+    PS(1, *off, 11)
+    PS(2, *line[0], 3)
+    M(QEvent.MouseButtonPress, *palm)
+    for k in range(3, 40):
+        PS(k, *line[k], 3)
+    M(QEvent.MouseButtonRelease, *palm)
+    lift(line[:40])
+    check("stream: a palm press does not make the board draw a stroke begun off it", items() == n0 and not drawn,
+          f"items +{items() - n0}, {len(drawn)} events")
+
+    # 17. The stream comes back as the pen lifts: the lagging mouse finishes the stroke, which ends.
+    for how in ("released", "released, and the pen gone", "a palm holds the mouse"):
+        drop()
+        b.pump(150)
+        d0 = len(S["doc"]["items"])
+        M(QEvent.MouseButtonPress, *line[0])
+        for x, y in line[1:60]:
+            M(QEvent.MouseMove, x, y)
+        hello()
+        if "gone" not in how:           # out of range already: the digitizer says nothing
+            PS(60, *line[79], 2)
+        for x, y in line[60:80]:
+            M(QEvent.MouseMove, x, y)
+        if "released" in how:
+            M(QEvent.MouseButtonRelease, *line[79])
+        b.pump(400)
+        down = b.ev("boardPen.penIsDown")
+        b.pump(1700)
+        near = b.ev("boardPen.penNear")
+        if "released" not in how:
+            M(QEvent.MouseButtonRelease, *line[79])
+        st = strokes_since(d0)
+        n = sum(1 for d in drawn if d != "up")
+        check(f"stream: back as the pen lifts ({how}), the stroke is whole and ends",
+              down is False and near is False and n == 80 and len(st) == 1,
+              f"down {down}, near {near}, {n} of 80 samples, {len(st)} strokes")
+
     # A stroke starting outside the board is not drawn on it.
     n0 = items()
     out = scene(-50, 300)
@@ -630,12 +745,6 @@ def test_diagram(data, api):
     check("stream: a stroke that starts off the board is not drawn on it", items() == n0)
     b.ev("boardPen.streamActive = false")
     b.pump(50)
-    n_before = items()
-    ink = b.r.findChild(object, "ink")
-    # A tiny pen dot is not an item either.
-    b.stroke((700, 700), (702, 701), n=1)
-    b.pump(1500)
-    check("diagram: a 2 px dot does not become an item", len(shapes(b)) == n_before and ink.property("strokeCount") == 0)
     b.close()
 
 
@@ -1459,8 +1568,8 @@ def run_one(name):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
     api = serve()
-    {"diagram": test_diagram, "chat": test_chat, "review": lambda d, a: (test_review(d, a), test_review_more(d, a)),
-     "maze": test_maze}[name](data, api)
+    {"diagram": test_diagram, "pen": test_pen, "chat": test_chat,
+     "review": lambda d, a: (test_review(d, a), test_review_more(d, a)), "maze": test_maze}[name](data, api)
     import preview as P
     warns = [w for w in P.problems]
     check(f"{name}: no QML warnings", not warns, "; ".join(warns[:3]))
@@ -1472,7 +1581,8 @@ if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     if which != "all":
         run_one(which)
-    # Each builds and drives its own app: side by side.
-    runs = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), n]) for n in ("diagram", "chat", "review", "maze")]
-    bad = max(r.wait() for r in runs)
+    # One after another: side by side, a loaded machine makes timing checks flaky.
+    bad = 0
+    for n in ("diagram", "pen", "chat", "review", "maze"):
+        bad |= subprocess.run([sys.executable, "-I", os.path.abspath(__file__), n]).returncode
     sys.exit(1 if bad else 0)

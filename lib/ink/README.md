@@ -35,7 +35,7 @@ the InkLayer's terms only if both have the same geometry.
 | `moves`, `rejected` | counts for the current stroke (`rejected` only in the mouse fallback) |
 | `debug` | log every pen down and up with sample counts to the journal (`[remarkabit] pen ...`) |
 | `acceptTouch` | desktop preview: every mouse event is the pen |
-| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `keepPx` 80, `liftMs` 120, `nearMs` 1500 |
+| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `keepPx` 80, `joinPx` 200, `liftMs` 120, `nearMs` 1500 |
 
 ### InkLayer (Item)
 
@@ -105,9 +105,15 @@ PenStream.qml and a stand-in QtWebSockets in `tools/preview/`):
   a drop. Nothing is replayed, so nothing is drawn twice.
 - A stroke under way when the stream drops goes on by mouse.
 - When the stream is back, a stroke the mouse is drawing goes on from the
-  digitizer if the digitizer has the pen where the mouse is; otherwise that
-  stroke ends. A stroke starts only where the agent marks a tip landing
-  (flag 8), so the rest of a stroke that was not this area's is never drawn.
+  digitizer: as the same stroke if the pen is within `joinPx` of the mouse
+  (which can lag; a straight line stands for the part it had not drawn),
+  otherwise, or if the mouse is at a palm more than `keepPx` away, as a new
+  stroke. Any other stroke starts only where the agent marks a tip landing
+  (flag 8), so the rest of a stroke that was not this area's is not drawn; if
+  the mouse's press arrives only after the stream is back, that press shows
+  the stroke is this area's.
+- If the pen has lifted by the time the stream is back, the mouse finishes its
+  stroke; it ends at the release, or `liftMs` after the mouse's last move.
 - PenStream reconnects 100 ms after a drop (backing off to 2 s).
 - The agent reads the pen's real state when it opens the digitizer and after
   the kernel drops events, so a stroke never starts at a stale point.
