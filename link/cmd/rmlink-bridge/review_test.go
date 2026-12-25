@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -408,5 +409,91 @@ func TestReviewOlderCopyKeptApart(t *testing.T) {
 	}
 	if got := shaOf(filepath.Join(decisionDir, "garden."+old.Sha256[:8]+".jsonl")); got != old.Sha256 {
 		t.Errorf("the older copy's decisions: %s", got)
+	}
+}
+
+// Whatever is in the folder by the time a copy's decisions arrive, they never
+// replace decisions on a later version, and a later copy's do replace earlier ones.
+func TestReviewVersionsInOrder(t *testing.T) {
+	texts := map[string]string{"A": "1. Version A.\n", "B": "1. Version B.\n2. More.\n", "C": "1. Version C.\n"}
+	for _, c := range []struct {
+		name, steps string // =X: the file becomes X (- removed); X: X is handed out; X!: decisions on X are sent; ?: old data without current_at
+		main        string // the version garden.jsonl is about at the end
+		apart       string // the version kept apart, if any
+		earlier     int
+	}{
+		{"older after a third version", "=A A =B B B! =C A!", "B", "A", 0},
+		{"older after a third version was opened", "=A A =B B B! =C C A!", "B", "A", 0},
+		{"older after the file was removed", "=A A =B B B! - A!", "B", "A", 0},
+		{"older, opened again before it was sent", "=A A =B B B! =C A A!", "B", "A", 0},
+		{"older sent twice", "=A A =B B B! =C A! A!", "B", "A", 1},
+		{"later, no longer in the folder", "=A A A! =B B =C B!", "B", "", 1},
+		{"later, file removed", "=A A A! =B B - B!", "B", "", 1},
+		{"same copy again, file removed", "=A A A! - A!", "A", "", 1},
+		{"current replaces", "=A A A! =B B B!", "B", "", 1},
+		{"put back to the first version", "=A A =B B B! =A A!", "A", "", 1},
+		{"put back and sent, then the other copy", "=A A =B B =A A! =C B!", "A", "B", 0},
+		{"a new review under the name", "=A A A! - =C C!", "C", "", 1},
+		{"file from before current_at", "=A A =B B B! ? =C A!", "B", "A", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reviewHome(t)
+			file, main := filepath.Join(reviewDir, "garden.md"), filepath.Join(decisionDir, "garden.jsonl")
+			sheets := map[string]sheet{}
+			about := func(path string) string {
+				b, err := os.ReadFile(path)
+				if err != nil {
+					return ""
+				}
+				var d decisionLine
+				first, _, _ := strings.Cut(string(b), "\n")
+				json.Unmarshal([]byte(first), &d)
+				for v, s := range sheets {
+					if s.Sha256 == d.Sha256 {
+						return v
+					}
+				}
+				return "?"
+			}
+			for i, st := range strings.Fields(c.steps) {
+				switch {
+				case st == "-":
+					os.Remove(file)
+				case st == "?":
+					b, _ := os.ReadFile(main)
+					os.WriteFile(main, regexp.MustCompile(`,"current_at":"[^"]*"`).ReplaceAll(b, nil), 0o600)
+				case st[0] == '=':
+					os.WriteFile(file, []byte(texts[st[1:]]), 0o600)
+					s, _, err := loadReview("garden.md")
+					if err != nil {
+						t.Fatal(err)
+					}
+					sheets[st[1:]] = s
+				case len(st) == 1:
+					if err := reviewDo(t, "get", map[string]any{"id": sheets[st].ID}, nil); err != nil {
+						t.Fatalf("step %d %s: %v", i, st, err)
+					}
+				default:
+					if err := reviewDo(t, "send", reviewSendReq{ID: sheets[st[:1]].ID, Decisions: []decision{{Index: 1, Decision: "do"}}}, nil); err != nil {
+						t.Fatalf("step %d %s: %v", i, st, err)
+					}
+				}
+			}
+			if got := about(main); got != c.main {
+				t.Errorf("garden.jsonl is about %q, want %q", got, c.main)
+			}
+			for v, s := range sheets {
+				want := ""
+				if v == c.apart {
+					want = v
+				}
+				if got := about(filepath.Join(decisionDir, "garden."+s.Sha256[:8]+".jsonl")); got != want {
+					t.Errorf("kept apart for %s: %q, want %q", v, got, want)
+				}
+			}
+			if old, _ := filepath.Glob(filepath.Join(decisionDir, "earlier", "*")); len(old) != c.earlier {
+				t.Errorf("earlier: %v, want %d", old, c.earlier)
+			}
+		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type finding struct {
@@ -28,6 +29,8 @@ type sheet struct {
 	Intro    string    `json:"intro"` // text before the first finding
 	Rest     string    `json:"rest"`  // text after or between findings that belongs to none
 	Findings []finding `json:"findings"`
+	// When this text was last known to be the review's current one (review.go).
+	CurrentAt time.Time `json:"current_at"`
 }
 
 var (
