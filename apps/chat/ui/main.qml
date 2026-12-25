@@ -261,7 +261,7 @@ Rectangle {
     function fail(code, name, r) {
         const kept = " Your writing is still below.";
         const wait = ["wait", "Wait and send"], retry = ["retry", "Try again"], tab = ["tab", "Another tab"], ok = ["ok", "OK"];
-        const read = r.data && r.data.text ? "The PC read: “" + short(r.data.shown || r.data.text) + "”. " : "";
+        const read = r.data && r.data.text ? "The PC read: “" + brief(r.data.shown || r.data.text) + "”. " : "";
         const t = {
             draft: ["Not sent: " + name + " already has unsent text in it",
                     "That text was left alone." + kept + " Send or clear that text on the PC, or let your message wait until it is gone.",
@@ -284,7 +284,7 @@ Rectangle {
         notice = { kind: "failed", title: t[0], detail: t[1], buttons: t[2] };
         status = t[0] + (code === "" ? ". Tap Try again (it will not be sent twice)." : ".");
     }
-    function short(t) { t = String(t); return t.length > 140 ? t.slice(0, 140) + "…" : t; }
+    function brief(t) { t = String(t); return t.length > 140 ? t.slice(0, 140) + "…" : t; }
 
     function act(what) {
         if (what === "cancel") { cancelHeld(); return; }
@@ -312,7 +312,7 @@ Rectangle {
             : h.code === "prompt" ? ["Waiting: " + h.name + " is asking a question", "Your message will be sent when it is answered."]
             : h.code === "notready" ? ["Waiting: " + h.name + " is not ready yet", "Your message will be sent when it is."]
             : ["Waiting: " + h.name + " is busy", "Your message will be sent when it is done."];
-        const n = { kind: "waiting", title: t[0], detail: t[1] + " Keep pen chat open.\n“" + short(h.shown) + "”",
+        const n = { kind: "waiting", title: t[0], detail: t[1] + " Keep pen chat open.\n“" + brief(h.shown) + "”",
                     buttons: [["cancel", "Cancel"]] };
         if (h.cancelled) { n.title = "Cancelling…"; n.detail = "Making sure it was not sent just now."; n.buttons = []; }
         if (!notice || notice.title !== n.title || notice.detail !== n.detail) notice = n;   // e-ink: redraw only news
