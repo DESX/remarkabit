@@ -345,7 +345,7 @@ func reviewSend(req reviewSendReq) (any, error) {
 		if !ok {
 			d = decision{Decision: "none", Mark: "none"}
 		}
-		if d.Decision != "none" {
+		if d.Decision != "none" && d.Decision != "unclear" {
 			saved++
 		}
 		if err := enc.Encode(decisionLine{s.Name, s.Sha256, f.Index, f.Item, f.Section, f.Title,
