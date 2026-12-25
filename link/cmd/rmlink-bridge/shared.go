@@ -792,7 +792,9 @@ func diagramAsk(target string, strokes [][]float64, text string) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("diagram: asked %s: %q", target, words)
+	log.Printf("diagram: asked %s (%d characters)", target, len(words))
+	saveAskBase(blockKey(target, prompt, since.UnixMilli()), d)
+	go followAsk(target, prompt, since)
 	return map[string]any{"text": prompt, "shown": words, "since": since.UnixMilli()}, nil
 }
 
@@ -810,11 +812,12 @@ func (b *bridge) diagramCall(kind string, raw json.RawMessage) (any, error) {
 	case "app.diagram.edit":
 		var req struct {
 			Ops []json.RawMessage `json:"ops"`
+			Rid string            `json:"rid"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
-		return diagramEdit(req.Ops)
+		return once("diagram.edit", req.Rid, func() (any, error) { return diagramEdit(req.Ops) })
 	case "app.diagram.new":
 		return diagramNew()
 	case "app.diagram.undo":
@@ -824,11 +827,12 @@ func (b *bridge) diagramCall(kind string, raw json.RawMessage) (any, error) {
 			Target  string      `json:"target"`
 			Strokes [][]float64 `json:"strokes"`
 			Text    string      `json:"text"`
+			Rid     string      `json:"rid"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
-		return diagramAsk(req.Target, req.Strokes, req.Text)
+		return once("diagram.ask", req.Rid, func() (any, error) { return diagramAsk(req.Target, req.Strokes, req.Text) })
 	}
 	return nil, fmt.Errorf("unknown app call %q", kind)
 }

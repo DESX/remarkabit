@@ -148,3 +148,21 @@ func TestPictureKindAndSVGSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestStrokesChecked(t *testing.T) {
+	for _, s := range [][][]float64{{{}}, {{0, 0, 0, 1e17}}, {{1, 2, 3}}, {}} {
+		if checkStrokes(s) == nil {
+			t.Errorf("%v accepted", s)
+		}
+	}
+	if checkStrokes([][]float64{{1, 2, 3, 4}}) != nil {
+		t.Error("a real stroke refused")
+	}
+	if img := render([][]float64{{0, 0, 10, 9000}}); img.Bounds().Dy() > 4001 {
+		t.Errorf("tall picture %v", img.Bounds())
+	}
+	b := &bridge{}
+	if _, err := b.safeAppCall("app.chat.send", []byte(`{"target":"@1","strokes":[[]]}`)); err == nil {
+		t.Error("an empty stroke was accepted")
+	}
+}

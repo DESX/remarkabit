@@ -26,9 +26,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"remarkabit/link/internal/tabs"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // diagramMarker marks a prompt as a shared-diagram prompt, so chat.reply
@@ -163,7 +166,14 @@ type diagramBlock struct {
 // the agent (at the place of the first of them, else on top), then the
 // person's items are deleted and moved. Items whose id is the person's are
 // skipped; missing ids are made up. Any malformed part fails it all.
-func applyBlock(d diagramDoc, js string) error {
+//
+// base, if known, is the diagram as it was sent to the agent with the ask
+// (item id -> item JSON). Then whatever changed since wins over the agent's
+// view of it (review finding 11): an item changed since is kept as it is now,
+// an item deleted since stays deleted, an item added since (by the person or
+// another agent) stays, and the person's items are moved or deleted only if
+// unchanged since.
+func applyBlock(d diagramDoc, js string, base map[string]string) error {
 	var blk diagramBlock
 	dec := json.NewDecoder(strings.NewReader(js))
 	if err := dec.Decode(&blk); err != nil {
@@ -223,6 +233,17 @@ func applyBlock(d diagramDoc, js string) error {
 			}
 		}
 	}
+	if base != nil && blk.Items != nil {
+		newItems = mergeAgentItems(items, newItems, base)
+	}
+	changed := func(m map[string]any) bool {
+		if base == nil {
+			return false
+		}
+		id, _ := m["id"].(string)
+		was, ok := base[id]
+		return !ok || was != itemJSON(m)
+	}
 	del := map[string]bool{}
 	for _, id := range blk.Delete {
 		del[id] = true
@@ -244,11 +265,11 @@ func applyBlock(d diagramDoc, js string) error {
 			}
 			continue
 		}
-		if del[m["id"].(string)] {
+		if del[m["id"].(string)] && !changed(m) {
 			continue
 		}
 		for _, mv := range blk.Move {
-			if mv.ID == m["id"] {
+			if mv.ID == m["id"] && !changed(m) {
 				moveItem(m, *mv.DX, *mv.DY)
 			}
 		}
@@ -269,7 +290,7 @@ func applyBlock(d diagramDoc, js string) error {
 
 // applyDiagramBlock applies js to the current diagram (the last good one if
 // the file is broken) and writes it once.
-func applyDiagramBlock(js string) error {
+func applyDiagramBlock(js string, base map[string]string) error {
 	if _, err := readDiagramFile(); err != nil {
 		return err
 	}
@@ -283,7 +304,7 @@ func applyDiagramBlock(js string) error {
 	if perr != nil {
 		d, _ = lastGood()
 	}
-	if err := applyBlock(d, js); err != nil {
+	if err := applyBlock(d, js, base); err != nil {
 		return err
 	}
 	out, err := encodeDiagram(d)
@@ -338,7 +359,8 @@ func applyBlockOnce(target, sent string, since int64, js string) map[string]any 
 		}
 	}
 	e := appliedEntry{Key: key, Applied: true}
-	if err := applyDiagramBlock(js); err != nil {
+	base, _ := loadAskBase(key)
+	if err := applyDiagramBlock(js, base); err != nil {
 		e.Applied, e.Error = false, oneLine(err.Error())
 		log.Printf("diagram: agent's block in %s not applied: %s", target, e.Error)
 	} else {
@@ -368,4 +390,132 @@ func diagramReply(target, sent string, since int64, state, text string) (string,
 		return rest, nil
 	}
 	return rest, applyBlockOnce(target, sent, since, block)
+}
+
+// itemJSON is an item's canonical JSON (map keys sorted), for comparing.
+func itemJSON(m map[string]any) string {
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// mergeAgentItems is the agent's new list of its items, adjusted for what
+// changed in cur (the diagram now) since base (what the agent was shown).
+func mergeAgentItems(cur []any, blockItems []any, base map[string]string) []any {
+	now := map[string]map[string]any{}
+	for _, it := range cur {
+		if m, ok := it.(map[string]any); ok && m["by"] == "agent" {
+			id, _ := m["id"].(string)
+			now[id] = m
+		}
+	}
+	inBlock := map[string]bool{}
+	var out []any
+	for _, it := range blockItems {
+		m := it.(map[string]any)
+		id, _ := m["id"].(string)
+		inBlock[id] = true
+		c, isNow := now[id]
+		_, wasThere := base[id]
+		switch {
+		case wasThere && !isNow:
+			log.Printf("diagram: block item %q skipped, deleted since the ask", id)
+		case isNow && wasThere && base[id] != itemJSON(c):
+			log.Printf("diagram: block item %q kept as it is, changed since the ask", id)
+			out = append(out, c)
+		case isNow && !wasThere:
+			log.Printf("diagram: block item %q kept as it is, added since the ask", id)
+			out = append(out, c)
+		default:
+			out = append(out, m)
+		}
+	}
+	// Agent items the block leaves out: dropped (the agent deleted them) only
+	// if they are as the agent saw them; otherwise kept.
+	for _, it := range cur {
+		m, ok := it.(map[string]any)
+		if !ok || m["by"] != "agent" {
+			continue
+		}
+		id, _ := m["id"].(string)
+		if inBlock[id] {
+			continue
+		}
+		if was, ok := base[id]; !ok || was != itemJSON(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// The diagram each ask was sent with, by blockKey, in diagrams/asks/.
+const maxAskBases = 50
+
+func askDir() string { return filepath.Join(diagramDir(), "asks") }
+
+func saveAskBase(key string, d diagramDoc) {
+	items, _ := d["items"].([]any)
+	base := map[string]string{}
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			id, _ := m["id"].(string)
+			base[id] = itemJSON(m)
+		}
+	}
+	b, err := json.Marshal(base)
+	if err == nil {
+		err = os.MkdirAll(askDir(), 0o700)
+	}
+	if err == nil {
+		err = writeAtomic(filepath.Join(askDir(), key+".json"), b)
+	}
+	if err != nil {
+		log.Printf("diagram: keeping the ask's diagram: %v", err)
+		return
+	}
+	files, _ := filepath.Glob(filepath.Join(askDir(), "*.json"))
+	if len(files) > maxAskBases {
+		sort.Slice(files, func(i, j int) bool { return modTime(files[i]).Before(modTime(files[j])) })
+		for _, f := range files[:len(files)-maxAskBases] {
+			os.Remove(f)
+		}
+	}
+}
+
+func modTime(f string) time.Time {
+	st, err := os.Stat(f)
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
+}
+
+func loadAskBase(key string) (map[string]string, bool) {
+	b, err := os.ReadFile(filepath.Join(askDir(), key+".json"))
+	if err != nil {
+		return nil, false
+	}
+	var base map[string]string
+	if json.Unmarshal(b, &base) != nil {
+		return nil, false
+	}
+	return base, true
+}
+
+// followAsk watches the ask's turn and applies the agent's block when it is
+// done, whether or not an app is polling (review finding 4). Gives up after
+// 30 minutes.
+func followAsk(target, prompt string, since time.Time) {
+	end := time.Now().Add(30 * time.Minute)
+	for time.Now().Before(end) {
+		time.Sleep(3 * time.Second)
+		r, err := tabs.LatestReply(target, prompt, since)
+		if err != nil {
+			continue // the tab may be gone for a moment
+		}
+		if r.State == tabs.StateDone {
+			diagramReply(target, prompt, since.UnixMilli(), r.State, r.Text)
+			return
+		}
+	}
+	log.Printf("diagram: stopped following the ask in %s after 30 minutes", target)
 }

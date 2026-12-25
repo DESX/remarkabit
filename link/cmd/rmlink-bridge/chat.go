@@ -60,7 +60,7 @@ var chatDir = func() string {
 
 func (b *bridge) handleApp(c *wire.Conn, m wire.Msg) {
 	reply := wire.Msg{Type: m.Type, ID: m.ID, OK: true}
-	data, err := b.appCall(m.Type, m.Data)
+	data, err := b.safeAppCall(m.Type, m.Data)
 	if err != nil {
 		reply.OK, reply.Error = false, err.Error()
 		log.Printf("%s: %v", m.Type, err)
@@ -91,57 +91,14 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 		return map[string]any{"tabs": out}, nil
 
 	case "app.chat.send":
-		var req struct {
-			Target  string      `json:"target"`
-			Strokes [][]float64 `json:"strokes"`
-			Text    string      `json:"text"` // already text (tests, or a typed fallback)
-			Mode    string      `json:"mode"` // "write" (default) or "draw"
-			Size    []float64   `json:"size"` // the drawing area, w and h (draw mode)
-		}
+		var req chatSendReq
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
 		if err := checkTarget(req.Target); err != nil {
 			return nil, err
 		}
-		text := strings.TrimSpace(req.Text)
-		shown := ""
-		if req.Mode == "draw" {
-			if len(req.Strokes) == 0 {
-				return nil, errors.New("nothing drawn")
-			}
-			d, err := saveDrawing(req.Strokes, req.Size)
-			if err != nil {
-				return nil, err
-			}
-			shown = fmt.Sprintf("(a drawing, %d strokes)", len(req.Strokes))
-			if text != "" { // a note with the drawing
-				shown = text + " " + shown
-				text = text + "\n\n" + d.prompt()
-			} else {
-				text = d.prompt()
-			}
-		} else if text == "" {
-			if len(req.Strokes) == 0 {
-				return nil, errors.New("nothing written")
-			}
-			var err error
-			if text, err = transcribe(req.Strokes); err != nil {
-				return nil, err
-			}
-		}
-		if text == "" {
-			return nil, errors.New("could not read the writing")
-		}
-		since, err := tabs.Send(req.Target, text)
-		if err != nil {
-			return nil, err
-		}
-		log.Printf("chat: sent %q to %s", text, req.Target)
-		if shown == "" {
-			shown = text
-		}
-		return map[string]any{"text": text, "shown": shown, "since": since.UnixMilli()}, nil
+		return once("chat.send", req.Rid, func() (any, error) { return chatSend(req) })
 
 	case "app.chat.reply":
 		var req struct {
@@ -244,8 +201,33 @@ func checkTarget(target string) error {
 	return fmt.Errorf("no Claude tab %q", target)
 }
 
+// checkStrokes: at least one point, every number finite and on (or near) the
+// tablet's screen, at most 20000 points. render needs this.
+func checkStrokes(strokes [][]float64) error {
+	n := 0
+	for _, s := range strokes {
+		if len(s)%2 != 0 {
+			return errors.New("a stroke has an odd number of coordinates")
+		}
+		for _, v := range s {
+			if math.IsNaN(v) || v < -5000 || v > 10000 {
+				return errors.New("a stroke is off the screen")
+			}
+		}
+		n += len(s) / 2
+	}
+	if n == 0 {
+		return errors.New("nothing written")
+	}
+	if n > 20000 {
+		return errors.New("too many points")
+	}
+	return nil
+}
+
 // render draws the strokes as black lines on white, cropped to the writing
-// with a margin and scaled to at most 1600 px wide.
+// with a margin and scaled to at most 1600 px wide and 4000 px high. Strokes
+// must pass checkStrokes.
 func render(strokes [][]float64) image.Image {
 	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
 	for _, s := range strokes {
@@ -258,6 +240,9 @@ func render(strokes [][]float64) image.Image {
 	scale := 1.0
 	if w := maxX - minX + 2*margin; w > 1600 {
 		scale = 1600 / w
+	}
+	if h := maxY - minY + 2*margin; h*scale > 4000 {
+		scale = 4000 / h
 	}
 	W := int((maxX-minX+2*margin)*scale) + 1
 	H := int((maxY-minY+2*margin)*scale) + 1
@@ -305,6 +290,9 @@ func claudeBin() string {
 const transcribePrompt = `The image file %s shows handwriting written with a pen on a tablet: a short message meant for a coding assistant. Transcribe it exactly. Keep the writer's words, spelling of names and punctuation; join the lines into normal sentences. If a word is unclear, give your best reading. Reply with only the transcribed text, nothing else.`
 
 func transcribe(strokes [][]float64) (string, error) {
+	if err := checkStrokes(strokes); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(chatDir, 0o700); err != nil {
 		return "", err
 	}
@@ -368,4 +356,68 @@ func servedQuestion(target string) (tabs.Question, bool) {
 	defer servedMu.Unlock()
 	q, ok := served[target]
 	return q, ok
+}
+
+type chatSendReq struct {
+	Target  string      `json:"target"`
+	Strokes [][]float64 `json:"strokes"`
+	Text    string      `json:"text"` // already text (tests, or a typed fallback)
+	Mode    string      `json:"mode"` // "write" (default) or "draw"
+	Size    []float64   `json:"size"` // the drawing area, w and h (draw mode)
+	Rid     string      `json:"rid"`  // the app's id for this send: a retry gets the first result
+}
+
+// chatSend is chat.send: handwriting (read on this PC), a drawing, or text,
+// typed into the tab.
+func chatSend(req chatSendReq) (any, error) {
+	text := strings.TrimSpace(req.Text)
+	shown := ""
+	if req.Mode == "draw" {
+		if len(req.Strokes) == 0 {
+			return nil, errors.New("nothing drawn")
+		}
+		d, err := saveDrawing(req.Strokes, req.Size)
+		if err != nil {
+			return nil, err
+		}
+		shown = fmt.Sprintf("(a drawing, %d strokes)", len(req.Strokes))
+		if text != "" { // a note with the drawing
+			shown = text + " " + shown
+			text = text + "\n\n" + d.prompt()
+		} else {
+			text = d.prompt()
+		}
+	} else if text == "" {
+		if len(req.Strokes) == 0 {
+			return nil, errors.New("nothing written")
+		}
+		var err error
+		if text, err = transcribe(req.Strokes); err != nil {
+			return nil, err
+		}
+	}
+	if text == "" {
+		return nil, errors.New("could not read the writing")
+	}
+	since, err := tabs.Send(req.Target, text)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("chat: sent %d characters to %s", len(text), req.Target)
+	if shown == "" {
+		shown = text
+	}
+	return map[string]any{"text": text, "shown": shown, "since": since.UnixMilli()}, nil
+}
+
+// safeAppCall is appCall, with a panic turned into an error for that call
+// instead of taking the bridge down.
+func (b *bridge) safeAppCall(kind string, raw json.RawMessage) (data any, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("%s: panic: %v", kind, p)
+			data, err = nil, fmt.Errorf("the PC failed on this call (%v)", p)
+		}
+	}()
+	return b.appCall(kind, raw)
 }

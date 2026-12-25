@@ -254,3 +254,19 @@ func TestAnswerOK(t *testing.T) {
 		t.Errorf("keys %q", k)
 	}
 }
+
+func TestSendLongTextShownAsPaste(t *testing.T) {
+	d := verified(t)
+	long := strings.Repeat("word ", 100)
+	must(t, os.WriteFile(d+"/screen.1", []byte(idleScreen), 0o644))
+	must(t, os.WriteFile(d+"/screen.2", []byte(typed("[Pasted text #3 +2 lines]")), 0o644))
+	if _, err := Send("@1", long); err != nil || !strings.HasSuffix(keysSent(d), "Enter\n") {
+		t.Errorf("err %v keys %q", err, keysSent(d))
+	}
+	if promptShowing(typed("[Pasted text #3]"), "short") {
+		t.Error("a paste placeholder for a short text")
+	}
+	if !promptShowing("x\n────────────\n❯ a very long wo\n  rd here\n────────────\n", "a very long word here") {
+		t.Error("a word split by wrapping")
+	}
+}

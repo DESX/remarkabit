@@ -60,13 +60,62 @@ func (b *bridge) loadKeys() error {
 		}
 		keys = append(keys, k)
 	}
-	if len(keys) == 0 {
-		return fmt.Errorf("no *.key files in %s (run rmctl keygen)", b.keyDir)
-	}
 	b.mu.Lock()
 	b.keys = keys
+	cur := b.cur
 	b.mu.Unlock()
+	// A connected tablet whose key is gone is cut off at once.
+	if cur != nil && cur.conn != nil && !hasKey(keys, cur.keyID) {
+		log.Printf("key %s no longer accepted: closing the connection from %s", cur.keyID, cur.remote)
+		cur.conn.Close()
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("no *.key files in %s: no tablet is accepted (rmctl keygen, then scripts/link-provision.sh over USB)", b.keyDir)
+	}
 	return nil
+}
+
+func hasKey(keys []secure.Key, id string) bool {
+	for _, k := range keys {
+		if k.ID() == id {
+			return true
+		}
+	}
+	return false
+}
+
+// revoke stops accepting every key now (a lost or stolen tablet): the key
+// files move to keys/revoked/, and the connection, if any, is closed. The
+// tablet can be paired again only over USB (rmctl keygen, link-provision.sh).
+func (b *bridge) revoke() (int, error) {
+	dir := filepath.Join(b.keyDir, "revoked")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	ents, err := os.ReadDir(b.keyDir)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	stamp := time.Now().Format("20060102-150405")
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".key") {
+			continue
+		}
+		if err := os.Rename(filepath.Join(b.keyDir, e.Name()), filepath.Join(dir, e.Name()+"."+stamp)); err != nil {
+			return n, err
+		}
+		n++
+	}
+	b.loadKeys() // now none: closes the connection
+	b.mu.Lock()
+	cur := b.cur
+	b.mu.Unlock()
+	if cur != nil && cur.conn != nil {
+		cur.conn.Close()
+	}
+	log.Printf("revoked %d key(s): no tablet is accepted now", n)
+	return n, nil
 }
 
 func (b *bridge) keysSnapshot() []secure.Key {
@@ -279,6 +328,18 @@ func (b *bridge) control() http.Handler {
 		}
 		writeJSON(w, 200, res)
 	})
+	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]string{"error": "POST only"})
+			return
+		}
+		n, err := b.revoke()
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"revoked": n, "accepted": 0})
+	})
 	mux.HandleFunc("/reload-keys", func(w http.ResponseWriter, r *http.Request) {
 		if err := b.loadKeys(); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -299,7 +360,7 @@ func main() {
 
 	b := &bridge{keyDir: *keyDir, pending: map[string]chan wire.Msg{}, changed: make(chan struct{})}
 	if err := b.loadKeys(); err != nil {
-		log.Fatal(err)
+		log.Print(err) // keep running: the control socket still works, and no tablet gets in
 	}
 
 	os.Remove(*sock)

@@ -54,6 +54,9 @@ func saveDrawing(strokes [][]float64, size []float64) (*drawing, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	if err := checkStrokes(d.Strokes); err != nil {
+		return nil, err
+	}
 	d.base = filepath.Join(dir, time.Now().Format("20060102-150405.000"))
 	js, _ := json.Marshal(d)
 	if err := os.WriteFile(d.base+".json", js, 0o600); err != nil {

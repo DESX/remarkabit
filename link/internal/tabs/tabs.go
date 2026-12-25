@@ -373,10 +373,20 @@ func promptShowing(screen, text string) bool {
 		for j := i + 1; j < len(lines) && !ruleRe.MatchString(lines[j]); j++ {
 			got += " " + strings.TrimSpace(lines[j])
 		}
-		return strings.Join(strings.Fields(got), " ") == strings.Join(strings.Fields(text), " ")
+		got = strings.Join(strings.Fields(got), "")
+		if len(text) >= pasteMin && pastedRe.MatchString(got) {
+			return true // Claude Code shows a long text typed at once as a paste
+		}
+		return got == strings.Join(strings.Fields(text), "") // wrapping may split words
 	}
 	return false
 }
+
+// Claude Code shows a long text that arrives at once as "[Pasted text #N]"
+// or "[Pasted text #N +M lines]" (whitespace removed here).
+var pastedRe = regexp.MustCompile(`^\[Pastedtext#\d+(\+\d+lines)?\]$`)
+
+const pasteMin = 200
 
 // capture is the pane's visible screen, plain text.
 func capture(paneID string) (string, error) {

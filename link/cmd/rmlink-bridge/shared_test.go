@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"math"
@@ -662,5 +663,67 @@ func TestStrayRepliesAreNotCalls(t *testing.T) {
 		if isAppCall(m) {
 			t.Errorf("answered a reply %+v", m)
 		}
+	}
+}
+
+func TestBlockMergesWithChangesSinceAsk(t *testing.T) {
+	sharedHome(t)
+	diagramEdit(ops(t, `[{"op":"add","item":{"id":"a1","by":"agent","kind":"rect","x":100,"y":100,"w":50,"h":40}},{"op":"add","item":{"id":"a2","by":"agent","kind":"rect","x":1,"y":1,"w":50,"h":40}},{"op":"add","item":{"id":"a4","by":"agent","kind":"rect","x":5,"y":5,"w":50,"h":40}},{"op":"add","item":{"id":"u1","by":"user","kind":"rect","x":300,"y":300,"w":50,"h":40}}]`))
+	_, d, _, _, _ := loadDiagram()
+	saveAskBase("k1", d) // the agent is asked now
+	// While it thinks, the person moves a1, deletes a2, moves u1; another agent adds a7.
+	diagramEdit(ops(t, `[{"op":"move","id":"a1","dx":500,"dy":0},{"op":"delete","id":"a2"},{"op":"move","id":"u1","dx":10,"dy":0},{"op":"add","item":{"id":"a7","by":"agent","kind":"rect","x":7,"y":7,"w":5,"h":5}}]`))
+	base, ok := loadAskBase("k1")
+	if !ok {
+		t.Fatal("no base")
+	}
+	// The agent keeps a1 and a2 as it saw them, drops a4, adds a3, deletes u1.
+	if err := applyDiagramBlock(`{"items":[{"id":"a1","kind":"rect","x":100,"y":100,"w":50,"h":40},{"id":"a2","kind":"rect","x":1,"y":1,"w":50,"h":40},{"id":"a3","kind":"rect","x":9,"y":9,"w":5,"h":5}],"delete":["u1"]}`, base); err != nil {
+		t.Fatal(err)
+	}
+	_, d, _, _, _ = loadDiagram()
+	got := map[string]map[string]any{}
+	for _, it := range d["items"].([]any) {
+		m := it.(map[string]any)
+		got[m["id"].(string)] = m
+	}
+	if got["a1"] == nil || got["a1"]["x"].(float64) != 600 {
+		t.Errorf("the person's move of a1 was undone: %v", got["a1"])
+	}
+	if got["a2"] != nil {
+		t.Error("a2, deleted since the ask, came back")
+	}
+	if got["a3"] == nil || got["a7"] == nil {
+		t.Errorf("new items lost: a3 %v a7 %v", got["a3"], got["a7"])
+	}
+	if got["a4"] != nil {
+		t.Error("a4, which the agent dropped, is still there")
+	}
+	if got["u1"] == nil {
+		t.Error("u1, moved by the person since the ask, was deleted by the agent")
+	}
+}
+
+func TestOnceByRid(t *testing.T) {
+	n := 0
+	f := func() (any, error) { n++; time.Sleep(50 * time.Millisecond); return n, nil }
+	done := make(chan any)
+	go func() { v, _ := once("x", "r1", f); done <- v }()
+	time.Sleep(10 * time.Millisecond)
+	v2, _ := once("x", "r1", f) // a retry while the first is still running
+	v1 := <-done
+	v3, _ := once("x", "r1", f) // a retry after it finished
+	if n != 1 || v1 != 1 || v2 != 1 || v3 != 1 {
+		t.Errorf("ran %d times: %v %v %v", n, v1, v2, v3)
+	}
+	fails := 0
+	g := func() (any, error) { fails++; return nil, errors.New("busy") }
+	once("x", "r2", g)
+	once("x", "r2", g)
+	if fails != 2 {
+		t.Error("a failed call must be tried again")
+	}
+	if _, err := once("x", "", g); err == nil || fails != 3 {
+		t.Error("no rid: always runs")
 	}
 }

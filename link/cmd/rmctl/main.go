@@ -118,7 +118,7 @@ func bundle(dir string) []byte {
 
 func main() {
 	if len(os.Args) < 2 {
-		die("usage: rmctl keygen|status|ping|deploy <dir> [name]|restart|logs [n]|rotate")
+		die("usage: rmctl keygen|status|ping|deploy <dir> [name]|restart|logs [n]|rotate|revoke")
 	}
 	switch os.Args[1] {
 	case "keygen":
@@ -166,6 +166,10 @@ func main() {
 		fmt.Println(call(wire.Msg{Type: "logs", Data: data}, 30)["log"])
 	case "rotate":
 		show(do("POST", "/rotate", nil))
+	case "revoke":
+		// A lost tablet: stop accepting its key now, online or not.
+		show(do("POST", "/revoke", nil))
+		fmt.Println("No tablet is accepted now. To pair one again: rmctl keygen, then scripts/link-provision.sh over USB.")
 	default:
 		die("unknown command %q", os.Args[1])
 	}

@@ -3,6 +3,7 @@
 # Cloudflare involved. Uses a throwaway HOME; touches nothing else.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+export GOMODCACHE=$(go env GOMODCACHE) GOCACHE=$(go env GOCACHE)   # keep Go caches out of the throwaway HOME
 bin=$(mktemp -d); export HOME=$(mktemp -d); apps=$HOME/apps; port=18895
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$HOME" "$bin"' EXIT
 (cd "$here" && go build -o "$bin/" ./cmd/rmlink-bridge ./cmd/rmctl ./cmd/rmlink-agent)
@@ -96,4 +97,9 @@ s.sendall(bytes([0x82, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for 
 time.sleep(0.5); s.close()
 EOF
 "$bin/rmctl" status | grep -q '"connected": true' && "$bin/rmctl" ping | grep -q pong && pass "token-only impostor (no key) cannot take over" || fail "impostor displaced agent"
+"$bin/rmctl" revoke >/dev/null && pass "revoke"
+sleep 1.5
+"$bin/rmctl" status | grep -q '"connected": false' && pass "revoked tablet is cut off at once" || fail "still connected after revoke"
+sleep 3
+"$bin/rmctl" status | grep -q '"connected": false' && pass "revoked tablet cannot reconnect" || fail "reconnected after revoke"
 echo "all local link tests passed"
