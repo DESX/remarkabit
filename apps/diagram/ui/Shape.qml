@@ -10,6 +10,8 @@ Item {
     property real dx: 0
     property real dy: 0
     property bool selected: false
+    property bool pending: false        // not saved on the PC yet: drawn grey
+    readonly property color inkColor: pending ? "#808080" : "black"
     property var world: null            // the board: world.find(id), world.rev bumps when items move
 
     readonly property var it: { try { return JSON.parse(json); } catch (e) { return {}; } }
@@ -35,7 +37,7 @@ Item {
             readonly property real len: Math.sqrt((modelData[2] - modelData[0]) * (modelData[2] - modelData[0]) +
                                                   (modelData[3] - modelData[1]) * (modelData[3] - modelData[1]))
             antialiasing: true
-            color: "black"
+            color: shape.inkColor
             radius: shape.lw / 2
             width: len + shape.lw
             height: shape.lw
@@ -55,7 +57,7 @@ Item {
         radius: Geo.num(shape.it.r, 0)
         color: "transparent"
         border.width: shape.lw
-        border.color: "black"
+        border.color: shape.inkColor
         antialiasing: true
     }
 
@@ -72,6 +74,7 @@ Item {
         wrapMode: Text.WordWrap
         fontSizeMode: Text.Fit
         minimumPixelSize: 18
+        color: shape.inkColor
         font.pixelSize: Geo.num(shape.it.size, 40)
     }
 
@@ -81,6 +84,7 @@ Item {
         x: 0; y: 0
         text: shape.it.text || ""
         font.pixelSize: Geo.textSize(shape.it)
+        color: shape.inkColor
         lineHeight: 1.25
     }
 

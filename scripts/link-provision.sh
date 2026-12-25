@@ -12,6 +12,9 @@ keys=(~/.config/remarkabit/keys/*.key)
 ssh "$host" 'mkdir -p /home/root/remarkabit && umask 077 && mkdir -p /home/root/.config/remarkabit'
 scp -q "$root/build/link/rmlink-agent-armv7" "$host:/home/root/remarkabit/rmlink-agent.new"
 scp -q "$root/device/systemd/remarkabit-link.service" "$host:/etc/systemd/system/"
+# The agent asks the boot breaker before any restart of xochitl.
+scp -q "$root/device/remarkabit-boot.sh" "$host:/home/root/remarkabit/boot.sh.new"
+ssh "$host" 'chmod 755 /home/root/remarkabit/boot.sh.new && mv /home/root/remarkabit/boot.sh.new /home/root/remarkabit/boot.sh'
 # Key goes over the USB SSH session's stdin; never on a command line.
 ssh "$host" 'umask 077; cat > /home/root/.config/remarkabit/link.key.tmp && mv /home/root/.config/remarkabit/link.key.tmp /home/root/.config/remarkabit/link.key' < "${keys[0]}"
 ssh "$host" "umask 077; echo '{\"url\":\"$url\"}' > /home/root/.config/remarkabit/link.json

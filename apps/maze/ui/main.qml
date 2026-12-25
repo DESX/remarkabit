@@ -127,22 +127,46 @@ Rectangle {
     }
 
     // ---- records ----------------------------------------------------------------
+    // Unreadable records are never taken for empty ones and overwritten: the
+    // bad value is copied to records.bad.<time>, and the last good one
+    // (records.good, kept at every load and save) is loaded instead.
+    function parseRecords(json) {
+        const data = JSON.parse(json);
+        if (!data || typeof data !== "object" || !data.mazes || typeof data.mazes !== "object")
+            throw new Error("no mazes in it");
+        return data.mazes;
+    }
     function loadRecords() {
         if (!store.item) { console.log("[remarkabit] maze records: no store, not saving"); return; }
-        try {
-            const json = store.item.load();
-            const data = json ? JSON.parse(json) : null;
-            mazes = data && data.mazes ? data.mazes : {};
-        } catch (e) {
-            console.log("[remarkabit] maze records unreadable: " + e);
-            mazes = {};
+        const json = String(store.item.load() || "");
+        if (json === "") mazes = {};
+        else {
+            try {
+                mazes = parseRecords(json);
+                if (String(store.item.load("records.good") || "") !== json) store.item.save(json, "records.good");
+            } catch (e) {
+                let bad = String(store.item.load("records.bad.last") || "");
+                if (!bad || String(store.item.load(bad) || "") !== json) {     // one copy per bad value
+                    bad = "records.bad." + Date.now();
+                    store.item.save(json, bad);
+                    store.item.save(bad, "records.bad.last");
+                }
+                console.log("[remarkabit] maze records unreadable (" + e + "): kept as " + bad);
+                let good = {};
+                try { good = parseRecords(String(store.item.load("records.good") || "")); }
+                catch (e2) { console.log("[remarkabit] maze records: no good copy either (" + e2 + ")"); }
+                mazes = good;
+            }
         }
         recordsRev++;
         if (debug) console.log("[remarkabit] maze records " + Object.keys(mazes).length + " from " + store.item.path);
     }
     function saveRecords() {
         recordsRev++;
-        if (store.item) store.item.save(JSON.stringify({ v: 1, mazes: mazes }));
+        if (!store.item) return;
+        const json = JSON.stringify({ v: 1, mazes: mazes });
+        store.item.save(json);
+        store.item.save(json, "records.good");
     }
 
     function finish() {
@@ -465,6 +489,7 @@ Rectangle {
             id: fails
             objectName: "fails"
             anchors.fill: parent
+            keepFirstPoint: true            // marks, not samples
             thickness: Math.max(5, Math.round(root.inkWidth * 0.5))
             color: "#808080"
         }
@@ -473,6 +498,7 @@ Rectangle {
             id: ink
             objectName: "ink"
             anchors.fill: parent
+            keepFirstPoint: true            // the path starts at the circle, whatever is retracted
             thickness: root.inkWidth
             color: "black"
         }

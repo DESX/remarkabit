@@ -55,6 +55,14 @@ Draw a diagram together with an agent.
 - Notebooks and settings are never touched by remarkabit. A full backup from before anything was
   installed is in `~/backups/remarkable2/20261224/`.
 - After a reMarkable OS update xovi stays off by itself until it is re-checked (see below).
+- **Stock from the next boot on (off switch)**: `ssh rm2 sh remarkabit/boot.sh stock` (it creates
+  `/home/root/.config/remarkabit/stock`; add `xovi/stock` to go stock at once). Nothing restarts xochitl
+  with xovi while it is set, not even `make restart` or the link.
+- **If the UI keeps crashing**: after 2 boots in a row in which xochitl did not then run 3 minutes with
+  xovi, the tablet boots stock by itself (the boot breaker). `ssh rm2 sh remarkabit/boot.sh status` says
+  why it is stock; SSH over USB works either way.
+- **Re-arm** (after the off switch, or once the crash is fixed): `ssh rm2 sh remarkabit/boot.sh arm`, then
+  `make restart` or restart the tablet.
 
 ## Rebuilding and deploying
 Everything is built on this PC; heavy builds and tests can run on build01 (`remote 'cd link && go test ./...'`).
@@ -72,10 +80,14 @@ make rotate-key             # new shared key, pushed over the link
 Every build gets an id (`build/<app>/build-id`); the app logs `[remarkabit] build <app> <id>` and shows
 it small in a corner while `debug` is on. AppLoad caches an app's QML until xochitl restarts (or
 until all apps are closed and Reload is tapped), so deploy restarts xochitl. It first checks that the
-pen is not moving and the touchscreen is not touched (`RM_FORCE=1` skips that), and waits rather than
-let xochitl start a fourth time within 10 minutes: systemd allows 4 starts in 10 minutes, and the next
-failure runs `remarkable-fail`, which reboots the tablet (and right after an OS update would fall back to
-the other partition).
+pen is not moving and the touchscreen is not touched (`RM_FORCE=1` skips that), and never lets xochitl
+start a fourth time within 10 minutes, whatever caused the earlier starts: systemd allows 4 starts in
+10 minutes, and the next failure runs `remarkable-fail`, which reboots the tablet (and right after an OS
+update would fall back to the other partition). Every path enforces this: over USB `tools/rmdrive.py`
+waits for the budget; over the link the tablet's agent refuses the restart ("restart budget: 3 starts of
+xochitl in 10 min, try at HH:MM UTC", or "busy: the pen was used 20 s ago" if the pen or screen was used in
+the last minute), and the app is then deployed but runs after a later `make restart`. Neither restarts
+xochitl with xovi while the boot breaker holds the tablet stock.
 
 Notes for apps: the pen reaches AppLoad apps as mouse events, and a hand on the screen arrives as touch
 points plus mouse moves that look like the pen's; use `lib/ink` (PenInput, InkLayer, TapArea, documented
@@ -117,8 +129,18 @@ written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
   PNG in `~/.cache/remarkabit/chat/drawings/`, and the agent is told where (the groundwork for drawing
   diagrams together, `diagram.go`). It can answer with an SVG or PNG, which shows as a picture.
 - **Questions**: when the tab stops on a numbered menu (a permission prompt), pen chat shows the
-  question and its choices; tapping one answers it (`chat.answer`), only if the tab still asks exactly
-  that question.
+  whole question (in pages if long) and its choices; tapping one answers it (`chat.answer`). The
+  question has an id over its full text, every choice and the lines above the menu; the answer must
+  carry it, goes in as the number key only (never Enter), and is refused if the tab asks anything
+  else, if the question's top is off the PC's screen, or if that id was answered already.
+- **Typing into a tab** fails closed: only a pane verified to run Claude Code (its session file's
+  process, started when the file says, inside that pane), idle at an empty prompt with no menu; not
+  text starting with `/`, `!` or `#`; Enter only if the screen, read again, shows exactly the text.
+  A busy agent is refused ("send when it is done").
+- **Nothing lost or sent twice**: every send carries a request id, so tapping Send again after "Not
+  confirmed" never types it twice; strokes written while a send is read stay; the pad and a pending
+  reply are kept on the tablet and resume when the app is opened again. Polling retries with
+  backoff and stops after 30 minutes with a **Check again** button.
 
 ## Diagram: how it works
 `apps/diagram`: one diagram that the person and a Claude Code agent edit together, all vectors
@@ -136,9 +158,14 @@ bridge applies when the turn is done, so the agent touches no files and asks no 
 ## What is installed on the tablet
 - Vellum package manager (`/home/root/.vellum`) with xovi 0.3.3, AppLoad 0.6.0,
   qt-resource-rebuilder 19.0.1.
-- `remarkabit-xovi.service`: runs `xovi/start` at boot, only on OS 3.29.1.0.
+- `remarkabit-xovi.service`: runs the boot breaker `/home/root/remarkabit/boot.sh` (`device/remarkabit-boot.sh`)
+  at boot, which runs `xovi/start` only on OS 3.29.1.0, without the off switch, and unless 2 boots in a row
+  failed (its count is `/home/root/.local/state/remarkabit/boot-failures`; reset once xochitl has run
+  3 minutes with xovi). Tested off the device with `device/test-boot.sh`.
 - `remarkabit-link.service`: the link agent (`/home/root/remarkabit/rmlink-agent`, key and URL in
-  `/home/root/.config/remarkabit/`).
+  `/home/root/.config/remarkabit/`). It reads the pen and touchscreen (`/dev/input/event1`, `event2`;
+  read only) to know when the tablet is in use, and installs app bundles atomically (old or new app,
+  even across a power cut).
 - This PC's SSH key in `/home/root/.ssh/authorized_keys`.
 
 ## Remote link (Cloudflare Tunnel)
@@ -156,12 +183,14 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
   The tablet can call the bridge only with `app.chat.*` (pen chat) and `app.diagram.*` (Diagram).
 - Rotation: `make rotate-key` makes a new key, sends it over the encrypted link, waits for the tablet to
   reconnect with it, then deletes the old key. No USB needed. `scripts/link-provision.sh` (USB) re-pushes the key and agent.
+- Lost tablet: `rmctl revoke` stops accepting every key at once and closes the connection, online or
+  not (the keys move to `keys/revoked/`). Pair again over USB: `rmctl keygen`, `scripts/link-provision.sh`.
 - Services on the PC: `systemctl --user status remarkabit-bridge remarkabit-cloudflared`.
 
 ## After a reMarkable OS update
 The update replaces the root filesystem, which removes the systemd units; `/home` is kept.
 Check that xovi, AppLoad and qt-resource-rebuilder support the new version, run
-`ssh rm2 xovi/rebuild_hashtable`, update the version in `device/systemd/remarkabit-xovi.service`,
+`ssh rm2 xovi/rebuild_hashtable`, update `TESTED_OS` in `device/remarkabit-boot.sh`,
 then `make reinstall` (USB).
 
 ## Backup

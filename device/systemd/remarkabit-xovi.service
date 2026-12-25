@@ -1,14 +1,21 @@
-# remarkabit: start xovi (AppLoad etc.) at boot, but only on the OS version it
-# was tested on. On any other version the tablet boots stock; run
-# scripts/rm-reinstall.sh after checking xovi supports the new version.
+# remarkabit: start xovi (AppLoad etc.) at boot through the boot breaker
+# /home/root/remarkabit/boot.sh (device/remarkabit-boot.sh). It starts xovi only on
+# the tested OS version, never while the off switch /home/root/.config/remarkabit/stock
+# exists, and not after 2 boots in a row in which xochitl did not then run 3 minutes;
+# otherwise the tablet stays on the untouched stock interface.
+# Type=simple: nothing waits for it (the healthy watch lasts minutes), and the
+# "-" prefixes mean it can never fail; a missing script just skips it.
 [Unit]
-Description=Start xovi on a tested OS version (remarkabit)
+Description=Start xovi unless held off by the boot breaker (remarkabit)
 After=xochitl.service home.mount
 Requires=home.mount
+ConditionPathExists=/home/root/remarkabit/boot.sh
 
 [Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'grep -qx "REMARKABLE_RELEASE_VERSION=3.29.1.0" /usr/share/remarkable/update.conf || { echo "untested OS, staying stock"; exit 0; }; sleep 5; exec /home/root/xovi/start'
+Type=simple
+ExecStart=-/bin/sh /home/root/remarkabit/boot.sh boot
+ExecStop=-/bin/sh /home/root/remarkabit/boot.sh stop
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,8 @@
 #   make build APP=maze        apps/maze -> build/maze
 #   make preview APP=maze      headless screenshot at build/maze-preview.png
 #   make deploy APP=maze       build + copy to the tablet (USB, else the Cloudflare link)
-#   make restart               restart xochitl with xovi (reloads every app)
+#   make restart               restart xochitl with xovi (reloads every app), unless the
+#                              pen is in use, the restart budget is spent or xovi is held off
 #   make logs                  follow xochitl's log on the tablet
 #   make reinstall             re-apply system changes after an OS update (USB)
 #   make link-test             unit + local end-to-end tests of the Cloudflare link
@@ -43,7 +44,7 @@ shot:
 	mkdir -p build && tools/py tools/rmdrive.py shot build/screen.png
 
 restart:
-	. scripts/rm-host.sh && if [[ $$RM_VIA == usb ]]; then ssh rm2 '/home/root/xovi/start >/dev/null 2>&1; systemctl is-active xochitl'; else $$RMCTL restart; fi
+	. scripts/rm-host.sh && if [[ $$RM_VIA == usb ]]; then tools/py tools/rmdrive.py restart; else $$RMCTL restart; fi
 
 logs:
 	. scripts/rm-host.sh && if [[ $$RM_VIA == usb ]]; then ssh rm2 'journalctl -u xochitl -f -n 50 | grep -v "Hashed derived"'; else $$RMCTL logs 100; fi

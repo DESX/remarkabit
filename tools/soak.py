@@ -125,7 +125,7 @@ def main():
     procs["chat app"] = subprocess.Popen(
         [py, "-I", "tools/preview.py", "apps/chat", home + "/chat.png", "--set", "api=" + proxy,
          "--eval", "loadTabs()",
-         "--eval", f'target = "{target}"; targetName = "soak"; waiting = true; '
+         "--eval", f'target = "{target}"; targetName = "soak"; waiting = true; maxWaitMs = 1e9; '
                    f'poll(++gen, "{target}", "remarkabit soak: a prompt never sent", Date.now(), "")',
          "--wait", str(ms)], cwd=REPO, stdout=chat_out, stderr=subprocess.STDOUT)
     procs["diagram app"] = subprocess.Popen(

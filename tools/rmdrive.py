@@ -1,6 +1,7 @@
 """Drive the reMarkable 2 over USB for deploys and on-device tests.
 
     rmdrive.py open <app> [build-id]   restart xochitl, open the app, check its build id
+    rmdrive.py restart                 restart xochitl with xovi (make restart over USB)
     rmdrive.py shot <out.png>          save the screen
     rmdrive.py ink-test                the on-device ink test (make ink-test)
 
@@ -10,9 +11,11 @@ injected pen is not a real one: it goes through the same kernel input device
 and xochitl, but proves nothing about the digitizer hardware or the e-ink
 panel's own refresh.
 
-Safety: before restarting xochitl it checks that nobody is using the pen or
-the touchscreen (their interrupt counters must stay still), unless
-RM_FORCE=1. It never opens or changes notebooks.
+Safety: before restarting xochitl it checks that the boot breaker allows xovi
+(/home/root/remarkabit/boot.sh status), that nobody is using the pen or the
+touchscreen (unless RM_FORCE=1), and the restart budget: it waits rather than
+start xochitl while it has started 3 times in the last 10 minutes, any cause
+(the link agent refuses at the same count). It never opens or changes notebooks.
 """
 import json
 import math
@@ -27,6 +30,7 @@ REPO = os.path.dirname(HERE)
 HOST = os.environ.get("RM_HOST", "rm2")
 PROBE = "/home/root/rmprobe"
 APPS = "/home/root/xovi/exthome/appload"
+BOOT = "/home/root/remarkabit/boot.sh"
 SW, SH = 1404, 1872
 
 # xochitl UI positions (screen px, OS 3.29.1): library menu button, the
@@ -207,30 +211,60 @@ MAX_OWN_STARTS = 3   # restart only while fewer than this many starts are in the
 START_WINDOW = 600
 
 
+# The same journal entries the link agent counts (link/cmd/rmlink-agent/guard.go):
+# xochitl.service started, or failed to start.
+START_MATCH = ("MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=be02cf6855d2428ba40df7e9d022f03d "
+               "UNIT=xochitl.service")
+
+
 def recent_starts():
-    """Epoch times of xochitl starts (any cause) in the last 10 minutes."""
-    out = sh("journalctl -b --since '-11min' -o short-unix --no-pager | "
-             "grep 'Started reMarkable main application' || true")
+    """Epoch times of xochitl starts (any cause) in the last 10 minutes, oldest first.
+    A journalctl error raises (no restart), as in the agent."""
+    out = sh(f"journalctl -b --since '-11min' -o short-unix --no-pager {START_MATCH}")
     now = float(sh("date +%s").strip())
-    return [float(l.split()[0]) for l in out.splitlines() if l.strip() and now - float(l.split()[0]) < START_WINDOW]
+    times = [float(l.split()[0]) for l in out.splitlines() if re.match(r"^\d+(\.\d+)?\s", l)]
+    return sorted(t for t in times if now - t < START_WINDOW)
 
 
 def restart_budget():
-    starts = recent_starts()
-    if len(starts) < MAX_OWN_STARTS:
-        return
-    now = float(sh("date +%s").strip())
-    wait = min(starts) + START_WINDOW - now + 5
     limit = float(os.environ.get("RM_WAIT_MAX", "660"))
-    if wait > limit:
-        raise RuntimeError(f"xochitl started {len(starts)} times in 10 minutes; not restarting it again "
-                           f"for {wait:.0f} s (systemd's limit would reboot the tablet)")
-    print(f"xochitl started {len(starts)} times in the last 10 minutes; waiting {wait:.0f} s "
-          "before restarting it again, to stay clear of systemd's start limit", flush=True)
-    time.sleep(wait)
+    waited = 0.0
+    while True:
+        starts = recent_starts()
+        if len(starts) < MAX_OWN_STARTS:
+            return
+        now = float(sh("date +%s").strip())
+        # the count drops below the limit when this start leaves the window
+        wait = max(1.0, starts[len(starts) - MAX_OWN_STARTS] + START_WINDOW - now + 5)
+        if waited + wait > limit:
+            raise RuntimeError(f"xochitl started {len(starts)} times in 10 minutes; not restarting it again "
+                               f"for {wait:.0f} s (systemd's limit would reboot the tablet)")
+        print(f"xochitl started {len(starts)} times in the last 10 minutes; waiting {wait:.0f} s "
+              "before restarting it again, to stay clear of systemd's start limit", flush=True)
+        time.sleep(wait)
+        waited += wait
+
+
+def xovi_armed():
+    """Refuse unless the boot breaker allows xovi (no off switch, not tripped, tested OS)."""
+    r = subprocess.run(["ssh", HOST, f"sh {BOOT} status"], capture_output=True, text=True)
+    if r.returncode != 0:
+        why = (r.stdout + r.stderr).strip() or f"exit {r.returncode}"
+        raise RuntimeError(f"xovi is held off, not restarting xochitl: {why} "
+                           f"(re-arm: ssh {HOST} sh {BOOT} arm; install: make reinstall)")
+
+
+def restart_xovi():
+    """make restart over USB: the same checks as the link agent, then xovi/start."""
+    xovi_armed()
+    ensure_idle()
+    restart_budget()
+    out = sh("/home/root/xovi/start >/dev/null 2>&1; systemctl is-active xochitl", check=False)
+    print(f"xochitl {out.strip()}")
 
 
 def restart_xochitl():
+    xovi_armed()
     restart_budget()
     since = tablet_now()
     sh("systemctl restart xochitl")
@@ -693,6 +727,8 @@ def main():
         with AwakeHold():
             bid, _ = open_app(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
         print(f"running {sys.argv[2]} build {bid}")
+    elif cmd == "restart":
+        restart_xovi()
     elif cmd == "shot":
         grab().save(sys.argv[2])
     elif cmd == "palm-test":

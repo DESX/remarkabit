@@ -13,12 +13,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"remarkabit/link/internal/secure"
@@ -32,7 +35,21 @@ var (
 	appsRoot = flag.String("apps", "/home/root/xovi/exthome/appload", "AppLoad application directory")
 	appAddr  = flag.String("app-api", "127.0.0.1:8896", "local HTTP API for apps on the tablet (empty: off)")
 	once     = flag.Bool("once", false, "connect, send hello, wait for one ping round, exit (for testing)")
+
+	bootScript = flag.String("boot-script", "/home/root/remarkabit/boot.sh", "the boot breaker (its 'status' allows restarts)")
+	xoviStart  = flag.String("xovi-start", "/home/root/xovi/start", "restarts xochitl with xovi")
+	penDev     = flag.String("pen", "/dev/input/event1", "pen digitizer input device (empty: not watched, restarts refused)")
+	touchDev   = flag.String("touch", "/dev/input/event2", "touchscreen input device (empty: not watched, restarts refused)")
 )
+
+var restarts = &guard{
+	breaker: bootStatus,
+	starts:  journalStarts,
+	mono:    monoNow,
+	wall:    time.Now,
+	input:   newActivity(time.Now()),
+	start:   startXovi,
+}
 
 type config struct {
 	URL string `json:"url"`
@@ -85,8 +102,12 @@ func status() map[string]any {
 		}
 	}
 	host, _ := os.Hostname()
+	xovi := "armed"
+	if err := bootStatus(); err != nil {
+		xovi = err.Error()
+	}
 	return map[string]any{
-		"host": host, "os": osVersion(), "battery": battery(), "apps": apps,
+		"host": host, "os": osVersion(), "battery": battery(), "apps": apps, "xovi": xovi,
 		"uptime": readFirstLine("/proc/uptime"), "agent": agentVersion,
 		"time": time.Now().UTC().Format(time.RFC3339),
 	}
@@ -141,7 +162,12 @@ func extract(blob []byte, dir string) error {
 				return err
 			}
 			_, err = io.Copy(f, io.LimitReader(tr, h.Size))
-			f.Close()
+			if err == nil {
+				err = f.Sync() // on disk before the app is renamed into place
+			}
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
 			if err != nil {
 				return err
 			}
@@ -151,18 +177,85 @@ func extract(blob []byte, dir string) error {
 	}
 }
 
+// syncDir fsyncs a directory, so renames and new entries in it are on disk.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// syncTree fsyncs every directory under root (the files are synced as written).
+func syncTree(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return syncDir(p)
+		}
+		return nil
+	})
+}
+
+// exchangeDirs swaps two directories atomically; a variable for tests.
+var exchangeDirs = exchange
+
+var deployMu sync.Mutex
+
+// recoverApps finishes what an interrupted deploy (a power cut) left in root:
+// an app moved aside by the two-rename fallback comes back if the new one never
+// arrived, and leftover temporary directories go.
+func recoverApps(root string) {
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		p := filepath.Join(root, e.Name())
+		switch {
+		case strings.HasPrefix(e.Name(), ".old-"):
+			final := filepath.Join(root, strings.TrimPrefix(e.Name(), ".old-"))
+			if _, err := os.Lstat(final); errors.Is(err, fs.ErrNotExist) && appName.MatchString(filepath.Base(final)) {
+				if err := os.Rename(p, final); err == nil {
+					log.Printf("deploy: restored %s after an interrupted deploy", filepath.Base(final))
+					syncDir(root)
+					continue
+				}
+			}
+			os.RemoveAll(p)
+		case strings.HasPrefix(e.Name(), ".incoming-"):
+			os.RemoveAll(p)
+		}
+	}
+}
+
+// deploy installs an app bundle so that, even across a power cut, the app is
+// either the old one or the new one: the bundle is extracted into a temporary
+// directory next to the app and synced, then swapped in with one atomic rename.
 func deploy(name string, blob []byte) error {
 	if !appName.MatchString(name) {
 		return fmt.Errorf("bad app name %q", name)
 	}
+	deployMu.Lock()
+	defer deployMu.Unlock()
 	if err := os.MkdirAll(*appsRoot, 0o755); err != nil {
 		return err
 	}
+	recoverApps(*appsRoot)
 	tmp, err := os.MkdirTemp(*appsRoot, ".incoming-"+name+"-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	defer os.RemoveAll(tmp) // after a swap it holds the old app
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
 	if err := extract(blob, tmp); err != nil {
 		return err
 	}
@@ -171,16 +264,39 @@ func deploy(name string, blob []byte) error {
 			return errors.New("bundle has no manifest.json")
 		}
 	}
+	if err := syncTree(tmp); err != nil {
+		return err
+	}
 	final := filepath.Join(*appsRoot, name)
-	old := filepath.Join(*appsRoot, ".old-"+name)
-	os.RemoveAll(old)
-	if _, err := os.Stat(final); err == nil {
-		if err := os.Rename(final, old); err != nil {
+	if _, err := os.Lstat(final); errors.Is(err, fs.ErrNotExist) {
+		if err := os.Rename(tmp, final); err != nil {
 			return err
 		}
+		return syncDir(*appsRoot)
+	}
+	err = exchangeDirs(tmp, final)
+	if err == nil {
+		return syncDir(*appsRoot)
+	}
+	if !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EOPNOTSUPP) {
+		return err
+	}
+	// No atomic swap here: move the old app aside first; recoverApps puts it
+	// back if the power goes before the new one is in place.
+	old := filepath.Join(*appsRoot, ".old-"+name)
+	os.RemoveAll(old)
+	if err := os.Rename(final, old); err != nil {
+		return err
+	}
+	if err := syncDir(*appsRoot); err != nil {
+		os.Rename(old, final)
+		return err
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		os.Rename(old, final)
+		return err
+	}
+	if err := syncDir(*appsRoot); err != nil {
 		return err
 	}
 	os.RemoveAll(old)
@@ -219,12 +335,18 @@ func handle(c *wire.Conn, m wire.Msg) error {
 			set(map[string]string{"deployed": d.Name})
 		}
 	case "restart":
-		out, err := run(90*time.Second, "/home/root/xovi/start")
-		if err != nil {
-			fail(fmt.Errorf("%v: %s", err, out))
+		// {"force": true} skips only the pen/touch check, never the budget or the breaker.
+		var d struct {
+			Force bool `json:"force"`
 		}
-		st, _ := run(10*time.Second, "systemctl", "is-active", "xochitl")
-		set(map[string]string{"xochitl": strings.TrimSpace(st)})
+		json.Unmarshal(m.Data, &d)
+		st, err := restarts.restart(d.Force)
+		if err != nil {
+			fail(err)
+		}
+		if st != "" {
+			set(map[string]string{"xochitl": st})
+		}
 	case "logs":
 		var d struct {
 			Lines int `json:"lines"`
@@ -312,6 +434,19 @@ func main() {
 	log.SetFlags(0)
 	if *appAddr != "" && !*once {
 		go serveApps(*appAddr)
+	}
+	recoverApps(*appsRoot)
+	if !*once {
+		for _, w := range []struct {
+			path, dev string
+			f         eventFeeder
+		}{{*penDev, "pen", &penParser{}}, {*touchDev, "touchscreen", touchParser{}}} {
+			if w.path == "" {
+				restarts.input.setErr(w.dev, errors.New("no input device given"))
+				continue
+			}
+			go watchInput(w.path, w.dev, w.f, restarts.input)
+		}
 	}
 	backoff := time.Second
 	for {

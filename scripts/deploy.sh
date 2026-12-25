@@ -7,7 +7,10 @@
 # nobody is using the pen or screen (RM_FORCE=1 skips that). RM_OPEN=0 copies only.
 #
 # Over the Cloudflare link (no USB): deploy and restart xochitl; the new build
-# runs the next time the app is opened (there is no remote UI driving).
+# runs the next time the app is opened (there is no remote UI driving). The
+# agent refuses the restart while the pen or screen was used in the last minute,
+# xochitl has started 3 times in 10 minutes, or xovi is held off (boot breaker);
+# the app is then deployed but the old build runs until a later `make restart`.
 set -euo pipefail
 name=${1:?usage: deploy.sh <app>}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,7 +28,11 @@ if [[ $RM_VIA == usb ]]; then
   fi
 else
   "$RMCTL" deploy "$root/build/$name" "$name"
-  "$RMCTL" restart
+  if ! "$RMCTL" restart; then
+    echo "deployed $name build $id over the link, but xochitl was not restarted (reason above);" >&2
+    echo "the old build runs until xochitl restarts: make restart" >&2
+    exit 1
+  fi
   echo "deployed $name build $id over the link and restarted xochitl; open the app to run it"
   echo "(not verified running: that needs USB)"
 fi

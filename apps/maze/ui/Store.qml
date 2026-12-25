@@ -16,10 +16,12 @@ Item {
     // (xochitl's): only ever touch it once it points at our file.
     readonly property bool ok: String(settings.location) === path
 
-    function load() { return ok ? settings.value("records", "") : ""; }
-    function save(json) {
+    // key: "records" (the default), "records.good" (the last value that
+    // parsed) or "records.bad.<time>" (a copy of a value that did not).
+    function load(key) { return ok ? settings.value(key || "records", "") : ""; }
+    function save(json, key) {
         if (!ok) { console.log("[remarkabit] maze records: bad location " + settings.location + ", not saved"); return; }
-        settings.setValue("records", json);
+        settings.setValue(key || "records", json);
         settings.sync();
     }
 

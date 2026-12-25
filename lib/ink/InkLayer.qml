@@ -26,6 +26,9 @@ Item {
     property color color: "black"
     property real minStep: 2.5          // px between points; smaller = smoother, more items
     property bool fast: true            // fast e-ink waveform for this layer
+    // Keep a stroke's first point even when all its points turn out to be palm
+    // (the maze's path, whose first point is the start circle, not a sample).
+    property bool keepFirstPoint: false
 
     // Current stroke: points {x, y, d} (d = length so far) and one item per segment.
     property int count: 0               // number of points in the current stroke
@@ -40,6 +43,9 @@ Item {
     property var _segs: []
     property var _done: []              // finished strokes: arrays of items
     property var _donePts: []           // finished strokes: their points
+    property var _doneIds: []           // finished strokes: their ids
+    property int _curId: 0              // the current stroke's id
+    property int _lastId: 0
     property int retracted: 0           // points removed by retract() so far
 
     Component.onCompleted: PenState.addInk(ink)
@@ -65,6 +71,7 @@ Item {
     }
 
     function begin(x, y) {
+        _curId = ++_lastId;
         _pts = [{ x: x, y: y, d: 0, tag: PenState.sampleId, t: Date.now() }];
         _segs = [dotComponent.createObject(canvas, {
             x: x - thickness / 2, y: y - thickness / 2, width: thickness, height: thickness,
@@ -104,22 +111,33 @@ Item {
         if (count === 0) return;
         _done.push(_segs);
         _donePts.push(_pts);
+        _doneIds.push(_curId);
         _segs = []; _pts = [];
         count = 0; length = 0; strokeCount = _done.length;
     }
 
     // Remove the points that came from the pen samples in `ids` (an object used
     // as a set: {id: true}) and rejoin the line around them. A stroke's first
-    // point is never removed (it is where the pen went down). Returns how many
-    // points were removed.
+    // point is kept while any later point of it is real (it is where the pen
+    // went down, or the maze's start); a stroke whose points were all palm is
+    // dropped altogether (a palm that landed before its touch report would
+    // otherwise leave a dot). Returns how many points were removed.
     function retract(ids, maxAgeMs) {
         const since = Date.now() - (maxAgeMs || 2000);
+        const bad = p => p.t >= since && ids[p.tag];
         let removed = 0;
+        // Returns [points removed, the stroke is now empty].
         const revise = (pts, segs) => {
+            if (!keepFirstPoint && pts.length && pts.every(bad)) {
+                for (const s of segs) s.destroy();
+                const n = pts.length;
+                segs.length = 0; pts.length = 0;
+                return [n, true];
+            }
             let i = 1;
-            while (i < pts.length && !(pts[i].t >= since && ids[pts[i].tag])) i++;
-            if (i >= pts.length) return 0;
-            const keep = pts.slice(i).filter(p => !(p.t >= since && ids[p.tag]));
+            while (i < pts.length && !bad(pts[i])) i++;
+            if (i >= pts.length) return [0, false];
+            const keep = pts.slice(i).filter(p => !bad(p));
             const n = pts.length - i - keep.length;
             for (let k = i; k < segs.length; k++) segs[k].destroy();
             segs.length = i;
@@ -130,20 +148,67 @@ Item {
                 segs.push(_seg(q.x, q.y, p.x, p.y));
                 pts.push(p);
             }
-            return n;
+            return [n, false];
         };
-        removed += revise(_pts, _segs);
-        for (let k = _donePts.length - 1; k >= 0 && k >= _donePts.length - 3; k--)
-            removed += revise(_donePts[k], _done[k]);
+        const cur = revise(_pts, _segs);
+        removed += cur[0];
+        for (let k = _donePts.length - 1; k >= 0 && k >= _donePts.length - 3; k--) {
+            const r = revise(_donePts[k], _done[k]);
+            removed += r[0];
+            if (r[1]) { _done.splice(k, 1); _donePts.splice(k, 1); _doneIds.splice(k, 1); }
+        }
         if (removed > 0) {
             cleanRefresh();
             retracted += removed;
+            strokeCount = _done.length;
             if (_pts.length) {
                 const e = _pts[_pts.length - 1];
                 count = _pts.length; length = e.d; endPoint = Qt.point(e.x, e.y);
+            } else if (cur[1]) {
+                _segs = []; _pts = [];
+                count = 0; length = 0;
             }
         }
         return removed;
+    }
+
+    // The ids of the strokes strokes() returns, in the same order (the
+    // current one last, while there is one).
+    function strokeIds() { return _doneIds.concat(_pts.length ? [_curId] : []); }
+
+    // Remove only these strokes (ids from strokeIds()), finished or current;
+    // ink written since stays. quiet: as for clear().
+    function removeStrokes(ids, quiet) {
+        const gone = {};
+        for (const id of ids) gone[id] = true;
+        let n = 0;
+        for (let k = _doneIds.length - 1; k >= 0; k--) {
+            if (!gone[_doneIds[k]]) continue;
+            for (const s of _done[k]) s.destroy();
+            _done.splice(k, 1); _donePts.splice(k, 1); _doneIds.splice(k, 1);
+            n++;
+        }
+        if (_pts.length && gone[_curId]) {
+            for (const s of _segs) s.destroy();
+            _segs = []; _pts = [];
+            count = 0; length = 0;
+            n++;
+        }
+        if (n && !quiet) cleanRefresh();
+        strokeCount = _done.length;
+        return n;
+    }
+
+    // Draw saved strokes ([[x0, y0, x1, y1, ...], ...]) as finished strokes,
+    // e.g. a draft kept on the tablet. They cannot be retracted.
+    function addStrokes(list) {
+        for (const st of list) {
+            if (!st || st.length < 2) continue;
+            begin(st[0], st[1]);
+            for (let i = 2; i + 1 < st.length; i += 2) add(st[i], st[i + 1]);
+            for (const p of _pts) p.tag = 0;
+            end();
+        }
     }
 
     function points() { return _pts.map(p => Qt.point(p.x, p.y)); }
@@ -160,7 +225,7 @@ Item {
         if (!quiet) cleanRefresh();
         for (const s of _segs) s.destroy();
         for (const st of _done) for (const s of st) s.destroy();
-        _segs = []; _pts = []; _done = []; _donePts = [];
+        _segs = []; _pts = []; _done = []; _donePts = []; _doneIds = [];
         count = 0; length = 0; strokeCount = 0;
     }
 

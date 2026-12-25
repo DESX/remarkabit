@@ -7,6 +7,7 @@
 // link/cmd/rmlink-agent/apps.go), which forwards over the encrypted link.
 import QtQuick
 import "ink"
+import "agent"
 import "BuildInfo.js" as BuildInfo
 
 Rectangle {
@@ -15,7 +16,7 @@ Rectangle {
     color: "white"
 
     signal close
-    function unloading() { gen++; }
+    function unloading() { saveDraft(); gen++; }
 
     property bool debug: true
     property string api: "http://127.0.0.1:8896/"   // the link agent (tests point it elsewhere)
@@ -33,10 +34,18 @@ Rectangle {
     property int page: 0                // the reply page shown
     property bool drawMode: false       // Send sends a drawing (vectors), not handwriting
     property var pictures: []           // the reply's pictures [{id, name}]
-    property var pictureData: ({})      // id -> data: URL, once fetched
+    property var pictureData: ({})      // id -> data: URL, once fetched (only the current reply's)
     property int viewing: -1            // the picture shown full screen, -1 for none
-    property var question: null         // the tab asks this (a permission prompt): {text, options}
+    property var question: null         // the tab asks this (a permission prompt): {id, text, options, whole}
     property var pollArgs: null         // the reply being followed: [gen, target, sent, since]
+    property var follow: null           // the same, with its progress: {gen, target, sent, since, rid, have, failures, progress, state}
+    property bool reconnecting: false   // the last poll failed; retrying with backoff
+    property bool stalled: false        // stopped waiting (no news for maxWaitMs): Check again
+    property int maxWaitMs: 30 * 60 * 1000
+    // A send's request id: kept while the pad holds the same strokes, so a
+    // retry after a lost answer is never typed twice (the bridge remembers it).
+    property string sendRid: ""
+    property string sendKey: ""
 
     function call(name, body, done) {
         const x = new XMLHttpRequest();
@@ -52,12 +61,47 @@ Rectangle {
         x.send(JSON.stringify(body || {}));
     }
 
+    function newRid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+    // Retry delays after the 1st, 2nd, 3rd failure, then the last one for ever.
+    property var backoffMs: [2000, 5000, 10000, 30000]
+    function backoff(n) { return backoffMs[Math.max(0, Math.min(n, backoffMs.length) - 1)]; }
+    function later(ms, fn) { pollTimer.fn = fn; pollTimer.interval = ms; pollTimer.restart(); }
+    Timer { id: pollTimer; property var fn: null; onTriggered: { const f = fn; fn = null; if (f) f(); } }
+
+    // ---- kept on the tablet: the pad's draft and the reply being waited for --
+    function storeGet(key) {
+        if (!store.item) return null;
+        try { const v = store.item.get(key); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+    }
+    function storeSet(key, v) { if (store.item) store.item.set(key, v === null ? "" : JSON.stringify(v)); }
+    function saveDraft() {
+        draftTimer.stop();
+        const st = ink.strokes();
+        storeSet("draft", st.length ? { strokes: st, mode: drawMode, rid: sendRid, key: sendKey } : null);
+    }
+    Timer { id: draftTimer; interval: 1500; onTriggered: root.saveDraft() }   // after palm rejection has had its say
+    function restore() {
+        const d = storeGet("draft");
+        if (d && d.strokes && d.strokes.length) {
+            ink.addStrokes(d.strokes);
+            drawMode = !!d.mode;
+            sendRid = d.rid || ""; sendKey = d.key || "";
+        }
+        const p = storeGet("pending");
+        if (p && p.target && Date.now() - (p.at || 0) < 12 * 3600 * 1000) {
+            target = p.target; targetName = p.name || p.target;
+            youWrote = p.shown || "";
+            status = "Waiting for the reply from " + targetName + "…";
+            poll(++gen, p.target, p.sent, p.since, "", p.rid || "");
+        } else if (p) storeSet("pending", null);
+    }
+
     function loadTabs() {
-        status = "Loading your agent tabs…";
+        if (!busy && !waiting) status = "Loading your agent tabs…";
         call("chat.tabs", {}, function (r) {
-            if (!r.ok) { status = "Can't reach the PC: " + r.error; return; }
+            if (!r.ok) { if (!waiting) status = "Can't reach the PC: " + r.error; return; }
             tabs = r.data.tabs || [];
-            if (tabs.length === 0) { status = "No Claude tabs are open on the PC."; return; }
+            if (tabs.length === 0) { if (!waiting) status = "No Claude tabs are open on the PC."; return; }
             // No default: a message should never land in a tab nobody chose. The
             // tab chosen last time counts as chosen if it is still open under the
             // same name (tmux reuses window ids).
@@ -67,7 +111,7 @@ Rectangle {
                 const t = tabs.find(t => t.target === last && t.name === name);
                 if (t) { target = t.target; targetName = t.name; }
             }
-            if (!busy && !waiting)
+            if (!busy && !waiting && !stalled)
                 status = target ? "Write below, then tap Send." : "Choose a tab at the top, then write below.";
         });
     }
@@ -82,83 +126,164 @@ Rectangle {
 
     function send() {
         if (!target || busy || !ink.strokeCount && !ink.hasStroke) return;
-        const strokes = ink.strokes();
-        const draw = drawMode;
+        const strokes = ink.strokes(), ids = ink.strokeIds();   // only these are cleared when it is sent
+        const draw = drawMode, tgt = target, name = targetName;
+        const req = { target: tgt, strokes: strokes };
+        if (draw) { req.mode = "draw"; req.size = [pad.width, pad.height]; }
+        const key = JSON.stringify(req);
+        if (key !== sendKey || !sendRid) { sendKey = key; sendRid = newRid(); }
+        const rid = sendRid;
+        req.rid = rid;
         const myGen = ++gen;
         busy = true;
-        waiting = false;
+        waiting = false; stalled = false; reconnecting = false;
         status = draw ? "Sending your drawing…" : "Reading your writing…";
-        if (debug) console.log("[remarkabit] chat send " + strokes.length + " strokes to " + target);
-        const req = { target: target, strokes: strokes };
-        if (draw) { req.mode = "draw"; req.size = [pad.width, pad.height]; }
+        if (debug) console.log("[remarkabit] chat send " + strokes.length + " strokes to " + tgt + " rid " + rid);
         call("chat.send", req, function (r) {
             if (myGen !== gen) return;
             busy = false;
-            if (!r.ok) { status = "Not sent: " + r.error; return; }
-            ink.clear();
+            if (!r.ok) {
+                status = "Not confirmed: tap Send to retry (it will not be sent twice). " + r.error;
+                saveDraft();
+                return;
+            }
+            ink.removeStrokes(ids);     // what was written meanwhile stays
+            if (sendRid === rid) { sendRid = ""; sendKey = ""; }
+            saveDraft();
             youWrote = r.data.shown || r.data.text;
-            pictures = [];
+            picGen++; pictures = []; pictureData = ({});
             viewing = -1;
-            status = targetName + " is working…";
-            waiting = true;
+            status = name + " is working…";
             question = null;
-            poll(myGen, target, r.data.text, r.data.since, "");
+            storeSet("pending", { target: tgt, name: name, sent: r.data.text, since: r.data.since, rid: rid,
+                                  shown: youWrote, at: Date.now() });
+            poll(myGen, tgt, r.data.text, r.data.since, "", rid);
         });
     }
 
-    function poll(myGen, tgt, sent, since, have) {
+    // Follow the reply with long polls. A failed poll is retried with backoff
+    // (2, 5, 10, then every 30 s) and polling resumes when the link is back; it
+    // stops only when the reply is done, or with Check again after maxWaitMs
+    // without any news.
+    function poll(myGen, tgt, sent, since, have, rid) {
+        if (myGen !== gen) return;
+        let f = follow;
+        if (!f || f.gen !== myGen) {
+            f = { gen: myGen, target: tgt, sent: sent, since: since, rid: rid || "", have: "",
+                  failures: 0, progress: Date.now(), state: "" };
+            follow = f;
+        }
+        f.have = have || "";
         pollArgs = [myGen, tgt, sent, since];
+        waiting = true;
+        stalled = false;
         const asked = question ? question.text : "";
-        call("chat.reply", { target: tgt, sent: sent, since: since, wait: 25, have: have, asked: asked }, function (r) {
-            if (myGen !== gen) return;
-            if (!r.ok) { status = "Lost the reply: " + r.error; waiting = false; return; }
-            if (r.data.state === "asking" && r.data.question) {
-                question = r.data.question;
-                status = targetName + " is asking you:";
+        const t0 = Date.now();
+        call("chat.reply", { target: tgt, sent: sent, since: since, wait: 25, have: f.have, asked: asked, whole: true }, function (r) {
+            if (myGen !== gen || follow !== f) return;
+            const again = () => poll(myGen, tgt, sent, since, f.have, f.rid);
+            if (!r.ok) {
+                f.failures++;
+                if (Date.now() - f.progress > maxWaitMs) { giveUp(); return; }
+                reconnecting = true;
+                status = "Reconnecting… (" + r.error + ")";
+                later(backoff(f.failures), again);
+                return;
+            }
+            const d = r.data || {};
+            let news = false;
+            if (reconnecting) { reconnecting = false; status = targetName + " is working…"; }
+            f.failures = 0;
+            if (d.state !== f.state) { f.state = d.state; news = true; }
+            if (d.state === "asking" && d.question) {
+                if (!question || question.id !== d.question.id || question.text !== d.question.text) {
+                    question = d.question;
+                    status = targetName + " is asking you:";
+                    news = true;
+                }
             } else if (question) {
                 question = null;
                 status = targetName + " is working…";
+                news = true;
             }
-            if (r.data.text && r.data.text !== have) {
-                const first = replyText === "" || have === "";
-                replyText = plain(r.data.text);
+            if (d.text && d.text !== f.have) {
+                const first = replyText === "" || f.have === "";
+                replyText = plain(d.text);
                 if (first) page = 0;            // a new reply opens at its first page
+                f.have = d.text;
+                news = true;
             }
-            if (r.data.state === "done") {
+            if (news) f.progress = Date.now();
+            if (d.state === "done") {
                 waiting = false;
-                showPictures(r.data.pictures || []);
+                follow = null;
+                storeSet("pending", null);
+                showPictures(d.pictures || []);
                 status = "Reply from " + targetName + ". Write again below.";
-            } else {
-                poll(myGen, tgt, sent, since, r.data.text || have);
+                return;
             }
+            if (Date.now() - f.progress > maxWaitMs) { giveUp(); return; }
+            // A poll that comes back at once with nothing new must not spin.
+            if (!news && Date.now() - t0 < 1000) later(2000, again);
+            else again();
         });
+    }
+    function giveUp() {
+        waiting = false;
+        reconnecting = false;
+        stalled = true;
+        status = "No news from " + targetName + " for " + Math.round(maxWaitMs / 60000) + " minutes. Tap Check again.";
+    }
+    function checkAgain() {
+        const f = follow;
+        if (!f || busy) return;
+        follow = null;
+        status = "Checking for the reply…";
+        poll(++gen, f.target, f.sent, f.since, "", f.rid);
     }
 
     function answer(n) {
-        if (!question || !pollArgs) return;
+        if (!question || !pollArgs || question.whole !== true) return;
         const q = question;
         status = "Answering…";
-        call("chat.answer", { target: pollArgs[1], n: n, question: q.text }, function (r) {
+        call("chat.answer", { target: pollArgs[1], n: n, id: q.id, question: q.text }, function (r) {
             if (!r.ok) { status = "Not answered: " + r.error; return; }
-            if (question === q) question = null;
-            status = targetName + " is working…";
+            // The card stays until the next poll says the question is gone.
+            status = "Answered " + n + ". Waiting for " + targetName + "…";
         });
     }
 
+    // Only the current reply's pictures are kept in memory, and only while
+    // they are looked at (or were, in the last two minutes).
+    property int picGen: 0              // bumps with every new reply's pictures
     function showPictures(list) {
+        picGen++;
         pictures = list;
+        const d = {};
+        for (const p of list) if (pictureData[p.id]) d[p.id] = pictureData[p.id];
+        pictureData = d;
         if (list.length === 0) return;
-        for (const p of list) {
+        if (viewing === 0) fetchPictures();
+        else viewing = 0;               // a reply with pictures opens on the first (and fetches them)
+    }
+    function fetchPictures() {
+        const g = picGen;
+        for (const p of pictures) {
             if (pictureData[p.id]) continue;
             call("chat.image", { id: p.id }, function (r) {
+                if (g !== picGen) return;               // a newer reply: not needed
                 if (!r.ok) { status = "Could not load " + p.name + ": " + r.error; return; }
                 const d = Object.assign({}, pictureData);
                 d[p.id] = "data:image/png;base64," + r.data.png;
                 pictureData = d;
             });
         }
-        viewing = 0;                    // a reply with pictures opens on the first
     }
+    onViewingChanged: {
+        if (viewing >= 0) { freePictures.stop(); fetchPictures(); }
+        else freePictures.restart();
+    }
+    Timer { id: freePictures; interval: 120000; onTriggered: if (root.viewing < 0) root.pictureData = ({}) }
 
     // Markdown read badly on paper: drop the symbols, keep the words.
     function plain(t) {
@@ -168,6 +293,7 @@ Rectangle {
 
     Component.onCompleted: {
         console.log("[remarkabit] build " + BuildInfo.app + " " + BuildInfo.id + " size " + width + "x" + height);
+        restore();
         loadTabs();
     }
 
@@ -259,6 +385,16 @@ Rectangle {
                 lineHeight: pageView.lineH
             }
         }
+        BigButton {
+            objectName: "checkAgain"
+            visible: root.stalled && !root.busy
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.margins: 16
+            width: 400; height: 90
+            label: "Check again"
+            onTapped: root.checkAgain()
+        }
         Row {
             id: pager
             visible: pageView.pages > 1 || root.pictures.length > 0
@@ -299,43 +435,18 @@ Rectangle {
     }
 
     // ---- a question from the tab (permission prompt), over the reply -----------
-    Rectangle {
+    // It may grow over the pad for long choices; its text is paged.
+    QuestionCard {
         id: questionCard
-        objectName: "questionCard"
-        visible: root.question !== null
         x: replyBox.x; y: replyBox.y
-        width: replyBox.width; height: replyBox.height
-        radius: 18
-        border.width: 6
-        color: "white"
-        MouseArea { anchors.fill: parent }
-        Column {
-            x: 30; y: 26
-            width: parent.width - 60
-            spacing: 18
-            Text {
-                width: parent.width
-                text: root.question ? root.question.text : ""
-                wrapMode: Text.WrapAnywhere
-                maximumLineCount: 6
-                elide: Text.ElideRight
-                font.pixelSize: 38
-                font.bold: true
-            }
-            Repeater {
-                model: root.question ? root.question.options : []
-                BigButton {
-                    required property var modelData
-                    objectName: "answer" + modelData.n
-                    width: parent.width
-                    height: 110
-                    fontSize: 36
-                    wrap: true
-                    label: modelData.n + ".  " + modelData.label
-                    onTapped: root.answer(modelData.n)
-                }
-            }
-        }
+        z: 1
+        width: replyBox.width
+        minHeight: replyBox.height
+        maxHeight: root.height - y - 40 - 120 - 24
+        question: root.question
+        message: root.status
+        debug: root.debug
+        onAnswer: (n) => root.answer(n)
     }
 
     Text {
@@ -375,7 +486,8 @@ Rectangle {
             nearMs: 1000                // finger taps on buttons work 1 s after the pen lifts
             onDown: (x, y) => ink.begin(x, y)
             onMove: (x, y) => ink.add(x, y)
-            onUp: ink.end()
+            onUp: { ink.end(); draftTimer.restart(); }
+            onRetracted: draftTimer.restart()
         }
     }
 
@@ -386,13 +498,13 @@ Rectangle {
             width: 380
             label: "Clear"
             enabledLook: ink.strokeCount > 0 || ink.hasStroke
-            onTapped: ink.clear()
+            onTapped: { ink.clear(); root.saveDraft(); }
         }
         BigButton {
             objectName: "modeButton"
             width: 380
             label: root.drawMode ? "Mode: Draw" : "Mode: Write"
-            onTapped: root.drawMode = !root.drawMode
+            onTapped: { root.drawMode = !root.drawMode; root.saveDraft(); }
         }
         BigButton {
             width: 1620 - 80 - 30 * 2 - 380 * 2

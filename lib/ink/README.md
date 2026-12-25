@@ -42,11 +42,14 @@ the InkLayer's terms only if both have the same geometry.
 |---|---|
 | `begin(x, y)`, `add(x, y)`, `end()` | build strokes; `add` skips points closer than `minStep` |
 | `rollback(dist)` | erase the last `dist` px of the current stroke (maze wall bumps) |
-| `retract(ids)` | remove the points made by these pen samples, rejoin the line (called by PenInput through PenState) |
-| `strokes()` | every stroke as `[x0, y0, x1, y1, ...]` |
+| `retract(ids)` | remove the points made by these pen samples, rejoin the line (called by PenInput through PenState); a stroke whose points were all palm is dropped (no dot left), unless `keepFirstPoint` |
+| `strokes()`, `strokeIds()` | every stroke as `[x0, y0, x1, y1, ...]`; their ids, in the same order |
+| `removeStrokes(ids, quiet)` | remove only these strokes (e.g. the ones just sent), keep ink written since |
+| `addStrokes(list)` | draw saved strokes back (a draft); they cannot be retracted |
 | `clear()`, `cleanRefresh()` | erase all; refresh in the clean waveform for `cleanRefreshMs` |
 | `count`, `length`, `endPoint`, `hasStroke`, `strokeCount`, `retracted` | state |
 | `thickness`, `color`, `minStep`, `fast` | look; `fast` uses the pen waveform |
+| `keepFirstPoint` | never drop a stroke's first point (the maze's path, which starts at the circle) |
 
 ### TapArea (MouseArea)
 

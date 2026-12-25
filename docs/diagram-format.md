@@ -73,7 +73,13 @@ and then one fenced block:
 `items` replaces every item with `by: "agent"` (so leaving one out deletes it; new ones need new ids
 starting with `a`); `delete` and `move` are optional and act on the person's items. When the turn
 is done the bridge applies the block once (one undo step) and removes it from the reply text that
-`chat.reply` returns. An agent may still edit the file directly; that works too, but asks for
+`chat.reply` returns. The bridge follows the turn itself, so the block is applied even if the
+tablet stops polling or the app is closed.
+
+The block is merged against the diagram as it was sent with the ask (kept in `diagrams/asks/`):
+whatever changed since wins over the agent's view of it. An item moved or edited since keeps its
+new state, an item deleted since stays deleted, items added since (by the person or another
+agent) stay, and the person's items are moved or deleted by the block only if unchanged since. An agent may still edit the file directly; that works too, but asks for
 permission.
 
 ## Bridge calls (tablet -> agent on 127.0.0.1:8896 -> link -> bridge)
@@ -81,9 +87,12 @@ permission.
 - `diagram.get {rev, wait}` -> `{rev, doc, error}`: returns at once if the file's `rev` differs
   from the given one, else waits up to `wait` s (max 40) for a change. `rev` is a hash of the file.
   If the file does not parse (a bad agent edit), `doc` is the last good version and `error` says why.
-- `diagram.edit {ops}` -> `{rev, doc}`.
+- `diagram.edit {ops, rid}` -> `{rev, doc}`. `rid` is the app's id for this change: a retry with
+  the same rid gets the first result and is not applied again. The app keeps unsaved changes in
+  an outbox on disk (shown grey on the board) and retries them in order; a change the PC refuses
+  three times (HTTP 200 with `ok: false`, not a link error) is dropped with a message.
 - `diagram.new {}` -> `{rev, doc}`: archives the current diagram and starts an empty one.
-- `diagram.ask {target, strokes | text}` -> `{text, shown, since}`: the handwriting is transcribed
+- `diagram.ask {target, strokes | text, rid}` -> `{text, shown, since}` (rid as for edit): the handwriting is transcribed
   (as pen chat does), then sent to the agent's tab with the diagram and this format. The reply is
   followed with `chat.reply` (and `chat.answer`, `chat.image`) as in pen chat; its `diagram`
   block is applied when the turn is done, and `chat.reply` then also returns `diagram: {applied,
