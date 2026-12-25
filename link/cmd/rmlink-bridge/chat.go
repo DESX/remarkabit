@@ -46,6 +46,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"remarkabit/link/internal/tabs"
@@ -150,6 +151,7 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			Wait   int    `json:"wait"`  // seconds to wait for news (long poll)
 			Have   string `json:"have"`  // reply text the app already shows
 			Asked  string `json:"asked"` // the question the app already shows, if any
+			Whole  bool   `json:"whole"` // the app shows a question in full however long, and answers by id
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
@@ -164,15 +166,16 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			q := shownQuestion(req.Target, r.Question, req.Whole)
 			asked := ""
-			if r.Question != nil {
-				asked = r.Question.Text
+			if q != nil {
+				asked = q.Text
 			}
 			text, diag := diagramReply(req.Target, req.Sent, req.Since, r.State, r.Text)
 			if r.State == "done" || text != req.Have || asked != req.Asked || !time.Now().Before(end) {
 				out := map[string]any{"state": r.State, "text": text, "pictures": []picture{}}
-				if r.Question != nil {
-					out["question"] = r.Question
+				if q != nil {
+					out["question"] = q
 				}
 				if diag != nil {
 					out["diagram"] = diag
@@ -189,7 +192,8 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 		var req struct {
 			Target   string `json:"target"`
 			N        int    `json:"n"`
-			Question string `json:"question"`
+			Question string `json:"question"` // its text (apps that do not send id)
+			ID       string `json:"id"`       // the question's id, as chat.reply gave it
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
@@ -197,10 +201,21 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 		if err := checkTarget(req.Target); err != nil {
 			return nil, err
 		}
-		if err := tabs.Answer(req.Target, req.N, req.Question); err != nil {
+		id := req.ID
+		if id == "" {
+			// An app that answers by text: only a question it was shown in
+			// full (shownQuestion), matched by that text, and still the same
+			// question (id) when Answer looks again.
+			sq, ok := servedQuestion(req.Target)
+			if !ok || sq.Text != req.Question {
+				return nil, errors.New("the tab is asking something else now; look again")
+			}
+			id = sq.ID
+		}
+		if err := tabs.Answer(req.Target, req.N, id); err != nil {
 			return nil, err
 		}
-		log.Printf("chat: answered %d to %q in %s", req.N, req.Question, req.Target)
+		log.Printf("chat: answered %d to question %s in %s", req.N, id, req.Target)
 		return map[string]any{}, nil
 
 	case "app.chat.image":
@@ -319,4 +334,38 @@ func transcribe(strokes [][]float64) (string, error) {
 	text := strings.TrimSpace(string(out))
 	log.Printf("chat: %s -> %q", filepath.Base(path), text)
 	return text, nil
+}
+
+// The question each tab was last shown with, for apps that answer by text.
+var (
+	servedMu sync.Mutex
+	served   = map[string]tabs.Question{}
+)
+
+const tooLong = "The tab is asking a question that is too long to show here in full. Answer it on the PC."
+
+// shownQuestion is what the app may show of q. An app that does not show
+// questions in full (whole false) gets q only if its question card shows all
+// of it (q.Fits); otherwise a notice with no choices. What was shown is
+// remembered for chat.answer.
+func shownQuestion(target string, q *tabs.Question, whole bool) *tabs.Question {
+	servedMu.Lock()
+	defer servedMu.Unlock()
+	if q == nil {
+		delete(served, target)
+		return nil
+	}
+	if whole && q.Whole || !whole && q.Fits() {
+		served[target] = *q
+		return q
+	}
+	delete(served, target)
+	return &tabs.Question{Text: tooLong, Options: []tabs.Option{}}
+}
+
+func servedQuestion(target string) (tabs.Question, bool) {
+	servedMu.Lock()
+	defer servedMu.Unlock()
+	q, ok := served[target]
+	return q, ok
 }

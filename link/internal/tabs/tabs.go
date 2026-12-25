@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +56,7 @@ const (
 
 // Overridable for tests.
 var (
+	procDir   = "/proc"
 	tmuxBin   = "tmux"
 	claudeDir = defaultClaudeDir()
 	// skew is how far before `since` a prompt's transcript timestamp may be
@@ -100,6 +102,7 @@ func tmux(args ...string) ([]byte, error) {
 // session is ~/.claude/sessions/<pid>.json.
 type session struct {
 	PID       int    `json:"pid"`
+	ProcStart string `json:"procStart"` // the process's start time (/proc/<pid>/stat field 22)
 	SessionID string `json:"sessionId"`
 	Cwd       string `json:"cwd"`
 	Tmux      string `json:"tmux"`   // "main:@13.%13"
@@ -107,6 +110,47 @@ type session struct {
 }
 
 func alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
+// procStat is a process's parent pid and start time from /proc/<pid>/stat.
+func procStat(pid int) (ppid int, start string, ok bool) {
+	b, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", procDir, pid))
+	if err != nil {
+		return 0, "", false
+	}
+	s := string(b)
+	i := strings.LastIndex(s, ")")
+	if i < 0 {
+		return 0, "", false
+	}
+	f := strings.Fields(s[i+1:]) // f[0] is field 3 (state)
+	if len(f) < 20 {
+		return 0, "", false
+	}
+	ppid, err = strconv.Atoi(f[1])
+	return ppid, f[19], err == nil
+}
+
+// sameProcess: pid is still the process the session file was written by (not
+// a new process that got the same pid after a reboot or restart).
+func sameProcess(s session) bool {
+	_, start, ok := procStat(s.PID)
+	return ok && s.ProcStart != "" && start == s.ProcStart
+}
+
+// descends: pid is panePID or one of its descendants.
+func descends(pid, panePID int) bool {
+	for i := 0; i < 64 && pid > 1; i++ {
+		if pid == panePID {
+			return true
+		}
+		ppid, _, ok := procStat(pid)
+		if !ok {
+			return false
+		}
+		pid = ppid
+	}
+	return false
+}
 
 // sessionsByPane maps tmux pane id ("%13") to the live Claude session in it.
 func sessionsByPane() map[string]session {
@@ -118,7 +162,7 @@ func sessionsByPane() map[string]session {
 			continue
 		}
 		var s session
-		if json.Unmarshal(b, &s) != nil || s.Tmux == "" || !alive(s.PID) {
+		if json.Unmarshal(b, &s) != nil || s.Tmux == "" || !alive(s.PID) || !sameProcess(s) {
 			continue
 		}
 		if i := strings.LastIndex(s.Tmux, "."); i >= 0 {
@@ -131,13 +175,15 @@ func sessionsByPane() map[string]session {
 // pane is one tmux pane with what we know about it.
 type pane struct {
 	ID, WindowID, Name, Cwd, Cmd string
+	PID                          int // the pane's own process (its shell or program)
 	Active                       bool
-	Claude                       bool
+	Claude                       bool    // looks like Claude Code (for listing)
+	Verified                     bool    // a live session file whose process runs in this pane, and the pane runs claude
 	Sess                         session // zero if no session file
 }
 
 func listPanes(target string) ([]pane, error) {
-	args := []string{"list-panes", "-F", "#{pane_id}\t#{window_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_active}\t#{session_name}\t#{window_index}"}
+	args := []string{"list-panes", "-F", "#{pane_id}\t#{window_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_active}\t#{session_name}\t#{window_index}\t#{pane_pid}"}
 	if target == "" {
 		args = append(args, "-a")
 	} else {
@@ -155,8 +201,11 @@ func listPanes(target string) ([]pane, error) {
 			continue
 		}
 		p := pane{ID: f[0], WindowID: f[1], Name: f[2], Cwd: f[3], Cmd: f[4], Active: f[5] == "1"}
-		if s, ok := sess[p.ID]; ok {
-			p.Claude, p.Sess = true, s
+		if len(f) > 8 {
+			p.PID, _ = strconv.Atoi(f[8])
+		}
+		if s, ok := sess[p.ID]; ok && p.Cmd == "claude" && descends(s.PID, p.PID) {
+			p.Claude, p.Verified, p.Sess = true, true, s
 			if s.Cwd != "" {
 				p.Cwd = s.Cwd
 			}
@@ -238,39 +287,95 @@ func Clean(text string) string {
 	return strings.Join(strings.Fields(text), " ")
 }
 
+// ErrBusy is returned by Send while the tab's agent is working: a permission
+// menu could appear at any moment and take the typed text as an answer.
+var ErrBusy = errors.New("tabs: the agent is busy; send when it is done")
+
+// ErrCommand is returned by Send for text that Claude Code would treat as a
+// command (a leading "/", "!" for shell mode, "#").
+var ErrCommand = errors.New("tabs: text starts with / ! or #, which Claude Code runs as a command")
+
+// ErrChanged is returned by Send when the screen changed while typing (a menu
+// appeared, or the input box does not show the text): Enter is not pressed.
+var ErrChanged = errors.New("tabs: the tab changed while typing; nothing was sent")
+
 // Send types text literally into the target's Claude pane and presses Enter.
 // It returns the moment just before typing, to pass to LatestReply as since.
-// It refuses empty text, panes not running Claude Code, panes showing a menu,
-// and panes whose input box already holds a draft.
+// It fails closed: it types only into a pane verified to run Claude Code (a
+// live session file from a process inside that pane, and the pane's command
+// is claude), idle at an empty prompt with no menu; it refuses text that would
+// be a command; and before Enter it checks the screen again, pressing Enter
+// only if the input box shows exactly the typed text and no menu appeared.
 func Send(target, text string) (time.Time, error) {
 	text = Clean(text)
 	if text == "" {
 		return time.Time{}, errors.New("tabs: empty text")
 	}
+	if strings.ContainsAny(text[:1], "/!#") {
+		return time.Time{}, ErrCommand
+	}
 	p, err := resolve(target)
 	if err != nil {
 		return time.Time{}, err
 	}
-	if !p.Claude {
+	if !p.Verified {
 		return time.Time{}, ErrNotClaude
 	}
-	if scr, err := captureEsc(p.ID); err == nil {
-		if menuShowing(ansiRe.ReplaceAllString(scr, "")) {
-			return time.Time{}, ErrPrompt
-		}
-		if draftShowing(scr) {
-			return time.Time{}, ErrDraft
-		}
+	scr, err := captureEsc(p.ID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("tabs: cannot read the screen: %w", err)
+	}
+	plain := ansiRe.ReplaceAllString(scr, "")
+	switch {
+	case menuShowing(plain):
+		return time.Time{}, ErrPrompt
+	case draftShowing(scr):
+		return time.Time{}, ErrDraft
+	case busyShowing(plain) || p.Sess.Status == "busy":
+		return time.Time{}, ErrBusy
+	case !promptShowing(undimScreen(scr), ""):
+		return time.Time{}, ErrChanged
 	}
 	sent := time.Now()
 	if _, err := tmux("send-keys", "-t", p.ID, "-l", "--", text); err != nil {
 		return time.Time{}, err
 	}
 	time.Sleep(enterDelay)
+	scr, err = captureEsc(p.ID)
+	scr = undimScreen(scr)
+	if err != nil || menuShowing(scr) || !promptShowing(scr, text) {
+		// Leave the text for the person to see; clear it only if it is still
+		// in the input box and nothing else is showing.
+		if err == nil && !menuShowing(scr) && strings.Contains(scr, "❯ "+text[:min(len(text), 20)]) {
+			tmux("send-keys", "-t", p.ID, "C-u")
+		}
+		return time.Time{}, ErrChanged
+	}
 	if _, err := tmux("send-keys", "-t", p.ID, "Enter"); err != nil {
 		return time.Time{}, err
 	}
 	return sent, nil
+}
+
+// promptShowing: the input box ("❯ ..." between rules, near the bottom) holds
+// exactly text ("" for empty). A long text wraps onto the following lines.
+func promptShowing(screen, text string) bool {
+	lines := lastLines(screen, 30)
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimRight(lines[i], " ")
+		if !strings.HasPrefix(strings.TrimLeft(l, " "), "❯") {
+			continue
+		}
+		if i == 0 || !ruleRe.MatchString(lines[i-1]) {
+			return false // a ❯ that is not the input box (a menu cursor)
+		}
+		got := strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(l, " "), "❯"))
+		for j := i + 1; j < len(lines) && !ruleRe.MatchString(lines[j]); j++ {
+			got += " " + strings.TrimSpace(lines[j])
+		}
+		return strings.Join(strings.Fields(got), " ") == strings.Join(strings.Fields(text), " ")
+	}
+	return false
 }
 
 // capture is the pane's visible screen, plain text.
@@ -325,6 +430,15 @@ var (
 	ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	dimRe  = regexp.MustCompile(`\x1b\[2m.*?(\x1b\[(0|22)?m|$)`)
 )
+
+// undimScreen is the screen as plain text without what is drawn dim.
+func undimScreen(esc string) string {
+	lines := strings.Split(esc, "\n")
+	for i, l := range lines {
+		lines[i] = ansiRe.ReplaceAllString(undim(l), "")
+	}
+	return strings.Join(lines, "\n")
+}
 
 // undim removes text drawn dim.
 func undim(line string) string { return dimRe.ReplaceAllString(line, "") }

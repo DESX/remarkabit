@@ -115,8 +115,11 @@ func (b *bridge) handleWS(w http.ResponseWriter, r *http.Request) {
 			ch <- m
 			continue
 		}
-		if strings.HasPrefix(m.Type, "app.") {
+		if isAppCall(m) {
 			go b.handleApp(c, m)
+		} else if strings.HasPrefix(m.Type, "app.") && time.Since(lastStray) > time.Minute {
+			lastStray = time.Now()
+			log.Printf("dropped a stray %s reply from the agent (ok %v, %q)", m.Type, m.OK, m.Error)
 		}
 	}
 	c.Close()
@@ -314,4 +317,14 @@ func main() {
 	srv := &http.Server{Addr: *listen, Handler: pub, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("rmlink-bridge on %s, control %s, %d key(s)", *listen, *sock, len(b.keysSnapshot()))
 	log.Fatal(srv.ListenAndServe())
+}
+
+var lastStray time.Time
+
+// isAppCall: m is an app's call from the tablet, not a reply. A reply (the
+// agent answering one of ours late, or answering our reply to a call it had
+// given up on as an unknown command) must never be answered: the two sides
+// would bounce it back and forth for ever. App calls always carry data.
+func isAppCall(m wire.Msg) bool {
+	return strings.HasPrefix(m.Type, "app.") && !m.OK && m.Error == "" && len(m.Data) > 0
 }

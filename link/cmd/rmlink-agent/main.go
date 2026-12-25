@@ -290,6 +290,9 @@ func session(ctx context.Context) error {
 		if calls.Deliver(m) {
 			continue // a reply to an app call
 		}
+		if strings.HasPrefix(m.Type, "app.") || m.OK || m.Error != "" {
+			continue // a late reply to an app call that gave up: never answer a reply
+		}
 		if err := handle(c, m); err != nil {
 			if _, ok := err.(errRekey); ok {
 				log.Printf("key rotated; reconnecting")

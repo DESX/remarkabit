@@ -29,8 +29,8 @@ func TestParsePermissionMenu(t *testing.T) {
 	if len(q.Options) != 3 || q.Options[1].Label != "Yes, allow reading from /home/buk/.cache/remarkabit/chat/drawings during this session" || q.Options[2].Label != "No" {
 		t.Errorf("options %+v", q.Options)
 	}
-	if !selected(permScreen, 1) || selected(permScreen, 2) {
-		t.Error("cursor should be on 1")
+	if !q.Whole || q.ID == "" || !q.Fits() {
+		t.Errorf("whole %v id %q fits %v", q.Whole, q.ID, q.Fits())
 	}
 }
 

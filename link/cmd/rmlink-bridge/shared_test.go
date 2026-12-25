@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"remarkabit/link/internal/wire"
 	"strings"
 	"testing"
 	"time"
@@ -645,5 +646,21 @@ func TestDiagramBlock(t *testing.T) {
 	// Not a diagram prompt: text untouched, nothing applied.
 	if text, diag := diagramReply("t:1", "hello", 300, "done", "x\n```diagram\n{}\n```"); diag != nil || !strings.Contains(text, "```diagram") {
 		t.Fatal("applied a block for a plain chat prompt")
+	}
+}
+
+func TestStrayRepliesAreNotCalls(t *testing.T) {
+	call := wire.Msg{Type: "app.diagram.get", ID: "7", Data: []byte(`{"rev":""}`)}
+	if !isAppCall(call) {
+		t.Error("a call")
+	}
+	for _, m := range []wire.Msg{
+		{Type: "app.diagram.get", ID: "7", Error: `unknown command "app.diagram.get"`},
+		{Type: "app.diagram.get", ID: "7", OK: true, Data: []byte(`{}`)},
+		{Type: "app.diagram.get", ID: "7"},
+	} {
+		if isAppCall(m) {
+			t.Errorf("answered a reply %+v", m)
+		}
 	}
 }

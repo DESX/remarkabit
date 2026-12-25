@@ -1,6 +1,7 @@
 package tabs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -138,7 +139,7 @@ func TestLive(t *testing.T) {
 	if dir == "" {
 		dir = t.TempDir()
 	}
-	out, err := tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-n", "tabs-test", "-c", dir, "claude")
+	out, err := tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-n", "tabs-test", "-c", dir, "claude --permission-mode default")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +201,48 @@ func TestLive(t *testing.T) {
 	t.Logf("reply: %+v", r)
 	if r.State != StateDone || !strings.Contains(strings.ToLower(r.Text), "pong") {
 		t.Fatalf("got %+v", r)
+	}
+
+	// A permission question, answered by id: "No" (the last choice). Only the
+	// number key goes in; the command must not run.
+	const ask = "Use the Bash tool to run exactly: date > made-by-test.txt"
+	if since, err = Send(win, ask); err != nil {
+		t.Fatal(err)
+	}
+	var q *Question
+	for i := 0; i < 90 && q == nil; i++ {
+		time.Sleep(time.Second)
+		if r, err = LatestReply(win, ask, since); err != nil {
+			t.Fatal(err)
+		}
+		q = r.Question
+	}
+	if q == nil || !q.Whole || !strings.Contains(q.Text, "made-by-test.txt") {
+		t.Fatalf("no whole question: %+v", r)
+	}
+	t.Logf("question %s: %q %+v", q.ID, q.Text, q.Options)
+	if _, err := Send(win, "hello"); !errors.Is(err, ErrPrompt) {
+		t.Errorf("Send over a menu: %v", err)
+	}
+	no := q.Options[len(q.Options)-1]
+	if !strings.HasPrefix(no.Label, "No") {
+		t.Fatalf("last choice is %q", no.Label)
+	}
+	if err := Answer(win, no.N, "0000000000000000"); err == nil {
+		t.Error("answered with a wrong id")
+	}
+	if err := Answer(win, no.N, q.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := Answer(win, no.N, q.ID); err == nil {
+		t.Error("answered the same question twice")
+	}
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(filepath.Join(dir, "made-by-test.txt")); err == nil {
+		t.Error("the command ran though the answer was No")
+	}
+	if _, err := Send(win, "/clear"); !errors.Is(err, ErrCommand) {
+		t.Errorf("slash command: %v", err)
 	}
 }
 
