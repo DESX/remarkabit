@@ -101,6 +101,7 @@ The bridge and tablet agent are rebuilt and restarted with `make link-install` (
 the tablet over USB; xochitl is not restarted).
 
 ## Layout
+- `tools/hwr/`: a study, not in use: can the tablet read handwriting by itself (`docs/on-device-reading.md`).
 - `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
 - `scripts/`: `build-app.sh`, `deploy.sh`, `rm-host.sh` (USB first, then the link), `rm-reinstall.sh`, `link-provision.sh`.
 - `lib/ink/`: shared pen input and low-latency ink for every app (packed into each app as `import "ink"`).

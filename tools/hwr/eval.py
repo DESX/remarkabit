@@ -4,6 +4,7 @@
   eval.py --home DIR [--n 400] [--set brush|iam|brushpages|iampages] [--models brush3,small,tiny,accuscan,onlinehtr] [--width 0.05]
 
 DIR holds what docs/on-device-reading.md says to download (weights and data are not in this repo: their licences differ).
+The pages sets are for rmread with a pitch of 130; every other reader takes single lines.
 CER = character edits / characters; WER = word edits / words; case and punctuation count. Greedy CTC, no language model.
 BRUSH is what brush3 was trained on, so brush3's BRUSH number flatters it; the IAM lines are the fairer test.
 """
@@ -218,6 +219,7 @@ def inkcommons():
 def claude(data):
     """Today's reader: claude -p sonnet, as rmlink-bridge calls it, on pages of 10 lines drawn like its render()."""
     import tempfile
+    assert not a.set.endswith("pages"), "claude is given lines; a page drawn at one line's height is unreadable"
     got = []
     for i in range(0, len(data), 10):
         ims = [draw(s, 100) for _, s in data[i:i + 10]]

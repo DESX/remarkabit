@@ -2,7 +2,9 @@
 
 2026-12-24. Measured on public handwriting only; the tablet was not touched and no private writing was used.
 
-**Short answer: it can, but not well enough to replace the PC.** @SHORT@
+**Short answer: it can, but not well enough to replace the PC.** A 4.8 MB reader fits: about 1 second for half
+a line, 2 seconds for a full one on one of the tablet's two cores (estimated), and some 50 to 90 MB of memory while it works. On clear, plain English it got about 1
+word in 8 wrong where today's reader, Claude, got none; on hard lines every second word against 1 in 30.
 
 **Recommendation: a quick draft on the tablet, with the PC correcting it.** The draft shows what the tablet
 made of each line while you write; what is typed into a Claude tab stays the PC's reading. The draft goes to
@@ -93,4 +95,80 @@ How to read this:
   InkCommons' own page reports 23% wrong characters for the one person it was tuned on; my stroke timing for it was made up, which may cost it something.
 - Claude was asked for 10 lines per picture, one answer per line; the bridge sends one message and asks for joined sentences.
 
-@SPEED@
+## Measured: speed and memory
+
+`tools/hwr/rmread.cpp` with AccuScan's network runs as a real ARMv7 program under `qemu-arm` (Cortex-A7 mode). An emulator's time is not
+the tablet's, so ncnn's reference networks were run in the same way, whose times on an i.MX7 Dual (Cortex-A7, 1.0 GHz) are published.
+One thread:
+
+| Reference network | Emulated, CPU s | Published on the i.MX7 Dual, s | Real s per emulated s |
+|---|---|---|---|
+| squeezenet | 4.36 | 0.409 | 0.094 |
+| mobilenet | 10.61 | 0.708 | 0.067 |
+| mobilenet_v3 | 5.50 | 0.408 | 0.074 |
+| resnet18 | 16.79 | 1.247 | 0.074 |
+
+With 0.067 to 0.094 (all **estimates**, never run on a tablet; one core at 1.0 GHz):
+
+| Reader | Emulated, CPU s | Estimated on the tablet |
+|---|---|---|
+| AccuScan, half a line (512 px wide at the network's 64 px height) | 13.2 | 0.9 to 1.2 s |
+| **AccuScan, a full line of the pad (1024 px)** | 25.9 | **1.7 to 2.4 s** |
+| PP-OCRv6 small or Rnote, full line (960 px at 48 px) | 50.7 | 3.4 to 4.8 s |
+| PP-OCRv6 tiny, full line | 10.2 | 0.7 to 1.0 s |
+
+- Two threads made the published networks 1.7 to 1.9 times faster, and the tablet's clock is 1.2 GHz, not 1.0. Against that, xochitl
+  needs time too, and AccuScan's LSTM layers are not in any reference network. So the draft should use one core at low priority,
+  and read each line while the next one is being written.
+- Memory of `rmread` in the emulator: 45 MB with the network loaded, 47 to 78 MB at its peak on lines 280 to 740 px wide. An empty
+  program under the emulator takes 5 MB of that. A full line was not measured; expect up to 90 MB.
+- On disk: 3.6 MB program (static, needs nothing on the tablet) and 8.1 MB network.
+- Claude took 7 to 10 seconds for a picture of 10 lines, on the PC.
+
+## The three choices
+
+| | For | Against |
+|---|---|---|
+| All on the tablet | no picture of the writing goes to Anthropic; free; works without a link | about 1 word in 8 wrong at best; the text goes to an agent on the PC anyway |
+| **Draft on the tablet, PC corrects** | you see each line read 1 to 3 s after writing it, and a badly formed word can be rewritten before Send; usable when Claude is not reachable | more to build and keep working; two readings can differ |
+| As it is | nothing to do; the best reading | nothing to see until after Send |
+
+If keeping writing away from Anthropic is the wish, there is a fourth way that was not tested: a larger open reader on this PC. That has far more
+room than the tablet. The text itself still goes to Anthropic, because the agent is Claude.
+
+## The prototype
+
+`rmread` reads strokes in exactly the form pen chat sends them, splits them into written lines, and answers with text, how sure it is of
+its least certain letter, and the time taken. **Nothing uses it yet and it is not on the tablet.** What was checked: the
+converted network gives the same letters as the original on a test picture; the ARM program read all 13 plain lines like the PC version, except one word
+more wrong (7 of 51 instead of 6); two pages of four lines each, written 130 px apart like the pad's ruling, were split into the right lines; bad input gives an
+error, not a crash. Slanting or crowded lines were not tried.
+
+"Sure" helps only partly: misread lines scored 0.41 to 0.67 but one 0.99, right ones 0.64 to 0.99. It can mark doubtful lines but cannot decide that the PC
+is not needed.
+
+Next steps, in this order:
+1. Read the user's own writing with it, on this PC only, and count the errors. That decides whether the draft is worth showing.
+2. If at most about 1 word in 8 is wrong: have `rmlink-agent` start `rmread` on demand (`nice 19`, one thread, stopped after a minute unused)
+   and answer a local `chat.draft` call; pen chat shows the draft in small grey text above the pad.
+3. On the tablet, measure the time, the memory left for xochitl and whether ink still follows the pen while it reads.
+4. If it is not good enough: train AccuScan's network further on stroke-drawn lines. Corrections from the PC's readings are the best material, and stay here.
+
+## Repeating this
+
+Nothing downloaded is in the repo; the public repo holds only our own code. In a folder DIR (here `~/.cache/remarkabit/hwr`):
+`accuscan/model.onnx` from AccuScan's `web/public/models`; `ppocr6small/`, `ppocr6tiny/` and `brush3/` with `inference.onnx` and `.yml` from the links above;
+`dl/brush/x/BRUSH` unpacked; `dl/iam/style-*-{strokes,chars}.npy` from handwriting-synthesis; OnlineHTR's weights as `dl/onlinehtr/weights.npz`
+(the checkpoint's LSTM and linear arrays) and `alphabet.json`. BRUSH files are Python pickles; `eval.py` refuses anything in them but numpy arrays.
+
+```
+python tools/hwr/accuscan2ncnn.py DIR/accuscan/model.onnx DIR/conv/acc
+python tools/hwr/eval.py --home DIR --set iam --models accuscan-ncnn,small --show 13
+remote --pull .tools/hwr/target/out 'bash tools/hwr/build.sh'      # ARM program and speed ratios, 2 minutes plus the queue
+qemu-arm-static -cpu cortex-a7 rmread DIR/conv/acc 1 130 < strokes.jsonl
+```
+
+`build.sh` needs in `.tools/hwr`: Arm's GNU toolchain 13.3 for `arm-none-linux-gnueabihf` (`armgcc.tar.xz`), ncnn 20261020 (`ncnn.tgz`), Ubuntu's
+`qemu-arm-static`, and `models/`: `acc.param` and `.bin` as above, plus Rnote's and PP-OCRv6 tiny's models converted with `pnnx` for sizes 320 and 640
+(`b3.ncnn.*`, `tiny.ncnn.*`).
+
