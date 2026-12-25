@@ -12,16 +12,14 @@ package main
 // pen: a stroke drawn from it cannot be cut by a hand.
 //
 // Stream (text frames, one or more lines each):
-//   h 2 <screen w> <screen h> <boot> <seq> <digitizer 0|1>    on connect
-//   s <seq> <ms> <x> <y> <pressure> <flags>   one pen report (screen pixels,
+//   h 1 <screen w> <screen h>                 on connect, then "d <0|1>"
+//   s <ms> <x> <y> <pressure> <flags>         one pen report (screen pixels,
 //                                             portrait); flags 1 tip down,
-//                                             2 in range, 4 eraser end
+//                                             2 in range, 4 eraser end,
+//                                             8 the stroke starts here
 //   d <0|1>                                   the digitizer closed / opened
-//   l                                         samples were lost before the next
-//
-// /pen?after=N&boot=B first replays the kept samples after N (the last ~8 s),
-// if B is this agent's boot id, so an app that lost its connection carries on
-// the same stroke with nothing missing.
+// Apps from before "d" ignore it. Nothing is replayed after a reconnect: an
+// app uses the mouse while the stream is not live.
 
 import (
 	"encoding/json"
@@ -178,10 +176,13 @@ func (d *penDecoder) feed(e rawEvent) (penSample, bool) {
 		if d.rubber {
 			flags |= 4
 		}
-		if d.started && d.x == d.lastX && d.y == d.lastY && d.p == d.lastP && flags == d.lastFlags {
+		if tip && d.lastFlags&1 == 0 {
+			flags |= 8 // the tip just landed (not when the stroke was already under way at open)
+		}
+		if d.started && d.x == d.lastX && d.y == d.lastY && d.p == d.lastP && flags&^8 == d.lastFlags {
 			return penSample{}, false
 		}
-		d.started, d.lastX, d.lastY, d.lastP, d.lastFlags = true, d.x, d.y, d.p, flags
+		d.started, d.lastX, d.lastY, d.lastP, d.lastFlags = true, d.x, d.y, d.p, flags&^8
 		// rM2: the digitizer's X runs along the screen's height (bottom to top), Y along its width.
 		return penSample{
 			T:     e.ms(),
@@ -245,47 +246,43 @@ func resyncFrom(f *os.File, why string) func(d *penDecoder) {
 	}
 }
 
-// penHub numbers every sample, keeps the newest, and hands each to every
-// connected app.
+// penStateAtOpen reads the pen's state into a new decoder (a var for tests).
+var penStateAtOpen = func(f *os.File, d *penDecoder) { resyncFrom(f, "the digitizer opened")(d) }
+
+// penOpened makes the decoder for a newly opened digitizer.
+func penOpened(f *os.File) *penDecoder {
+	dec := newPenDecoder(absMax(f, absX), absMax(f, absY))
+	// The pen may already be down: start from its real state, not zeros.
+	penStateAtOpen(f, dec)
+	if dec.tip {
+		dec.lastFlags = 1 // a stroke under way: its next sample is not a start
+	}
+	dec.resync = resyncFrom(f, "pen events dropped by the kernel")
+	return dec
+}
+
+// penHub hands every sample to every connected app.
 type penHub struct {
 	mu      sync.Mutex
 	clients map[chan string]bool
-	seq     int64
-	recent  []string // "s <seq> ..." lines, oldest first
-	first   int64    // seq of recent[0]
 	device  bool
-	boot    string
 }
-
-const penKeep = 4096 // ~8 s of writing at 500 reports a second
 
 var pens = newPenHub()
 
-func newPenHub() *penHub {
-	return &penHub{clients: map[chan string]bool{}, boot: strconv.FormatInt(time.Now().UnixNano()&0xffffffffff, 36), first: 1}
-}
+func newPenHub() *penHub { return &penHub{clients: map[chan string]bool{}} }
 
-// attach adds a client; it returns the hello line and the kept samples after
-// `after` (if boot is this hub's), so nothing between is lost or doubled.
-func (h *penHub) attach(after int64, boot string) (chan string, string, []string) {
+// attach adds a client and returns its greeting (hello and digitizer state).
+func (h *penHub) attach() (chan string, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	c := make(chan string, 8192)
 	h.clients[c] = true
-	dev := 0
+	dev := "d 0"
 	if h.device {
-		dev = 1
+		dev = "d 1"
 	}
-	hello := fmt.Sprintf("h 2 %d %d %s %d %d", screenW, screenH, h.boot, h.seq, dev)
-	var replay []string
-	if boot == h.boot && after < h.seq {
-		if after+1 < h.first {
-			replay = append(replay, "l")
-			after = h.first - 1
-		}
-		replay = append(replay, h.recent[after+1-h.first:]...)
-	}
-	return c, hello, replay
+	return c, fmt.Sprintf("h 1 %d %d\n%s", screenW, screenH, dev)
 }
 
 func (h *penHub) remove(c chan string) {
@@ -303,7 +300,7 @@ func (h *penHub) fanout(line string) {
 		case c <- line:
 		default:
 			// Far behind (8192 lines, ~16 s of writing): cut it off rather than
-			// lose samples silently; the app reconnects and replays.
+			// lose samples silently; the app uses the mouse until it reconnects.
 			log.Printf("pen stream: a client is too slow; closing it")
 			delete(h.clients, c)
 			close(c)
@@ -314,15 +311,7 @@ func (h *penHub) fanout(line string) {
 func (h *penHub) send(s penSample) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.seq++
-	line := "s " + strconv.FormatInt(h.seq, 10) + " " + s.line()[2:]
-	h.recent = append(h.recent, line)
-	if len(h.recent) > penKeep {
-		n := len(h.recent) - penKeep
-		h.recent = append(h.recent[:0:0], h.recent[n:]...)
-		h.first += int64(n)
-	}
-	h.fanout(line)
+	h.fanout(s.line())
 }
 
 func (h *penHub) setDevice(up bool) {
@@ -348,8 +337,7 @@ func servePen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	c, hello, replay := pens.attach(after, r.URL.Query().Get("boot"))
+	c, hello := pens.attach()
 	defer pens.remove(c)
 	go func() { // the app closing is seen as a read error
 		for {
@@ -359,7 +347,7 @@ func servePen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	if err := conn.WriteMessage(websocket.TextMessage, []byte(strings.Join(append([]string{hello}, replay...), "\n"))); err != nil {
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(hello)); err != nil {
 		return
 	}
 	for line := range c {
@@ -455,10 +443,7 @@ func startInk(penPath, touchPath string) {
 	if penPath != "" {
 		var dec *penDecoder
 		go readRaw(penPath, 1, func(f *os.File) {
-			dec = newPenDecoder(absMax(f, absX), absMax(f, absY))
-			// The pen may already be down: start from its real state, not zeros.
-			resyncFrom(f, "the digitizer opened")(dec)
-			dec.resync = resyncFrom(f, "pen events dropped by the kernel")
+			dec = penOpened(f)
 			pens.setDevice(true)
 		}, func() { pens.setDevice(false) }, func(e rawEvent) {
 			inkRing.add(e)

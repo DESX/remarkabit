@@ -33,7 +33,7 @@ func TestPenDecoderMapsAndReportsOncePerChange(t *testing.T) {
 		t.Fatalf("hover %+v", got)
 	}
 	got = feed(pev(evKey, btnTouch, 1), pev(evAbs, absPressure, 900), pev(evSyn, 0, 0))
-	if len(got) != 1 || got[0].Flags != 3 || got[0].X < 701 || got[0].X > 703 || got[0].Y < 935 || got[0].Y > 937 {
+	if len(got) != 1 || got[0].Flags != 3|8 || got[0].X < 701 || got[0].X > 703 || got[0].Y < 935 || got[0].Y > 937 {
 		t.Fatalf("down %+v", got)
 	}
 	if got := feed(pev(evSyn, 0, 0)); len(got) != 0 {
@@ -78,9 +78,9 @@ func TestPenStreamDeliversEverySample(t *testing.T) {
 	defer srv.Close()
 	c := dialPen(t, srv.URL+"/pen")
 	defer c.Close()
-	hello := readLines(t, c, 1)
-	f := strings.Fields(hello[0])
-	if len(f) != 7 || f[0] != "h" || f[1] != "2" || f[2] != "1404" || f[3] != "1872" || f[6] != "0" {
+	// Protocol 1 as before, so apps from before 25 Dec still work; "d" is new
+	// and ignored by them.
+	if hello := readLines(t, c, 2); hello[0] != "h 1 1404 1872" || hello[1] != "d 0" {
 		t.Fatalf("hello %q", hello)
 	}
 	pens.setDevice(true)
@@ -93,44 +93,25 @@ func TestPenStreamDeliversEverySample(t *testing.T) {
 		t.Errorf("first %q", got[0])
 	}
 	for i, l := range got[1:] {
-		if !strings.HasPrefix(l, fmt.Sprintf("s %d %d ", i+1, i)) {
+		if l != fmt.Sprintf("s %d 1.0 2.0 0 3", i) {
 			t.Fatalf("line %d: %q", i, l)
 		}
 	}
 }
 
-func TestPenStreamReplaysAfterReconnect(t *testing.T) {
-	pens = newPenHub()
-	mux := http.NewServeMux()
-	mux.HandleFunc("/pen", servePen)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	for i := 0; i < 100; i++ {
-		pens.send(penSample{T: int64(i), Flags: 3})
-	}
-	c := dialPen(t, srv.URL+"/pen?after=90&boot="+pens.boot)
-	got := readLines(t, c, 11)
-	c.Close()
-	if len(got) != 11 || !strings.HasPrefix(got[1], "s 91 ") || !strings.HasPrefix(got[10], "s 100 ") {
-		t.Errorf("replay %q", got)
-	}
-	// Another boot's numbers mean nothing here: no replay.
-	c = dialPen(t, srv.URL+"/pen?after=90&boot=other")
-	pens.send(penSample{T: 100, Flags: 3})
-	got = readLines(t, c, 2)
-	c.Close()
-	if !strings.HasPrefix(got[1], "s 101 ") {
-		t.Errorf("other boot %q", got)
-	}
-	// Older than what is kept: a lost line, then all that is kept.
-	for i := 0; i < penKeep+50; i++ {
-		pens.send(penSample{Flags: 3})
-	}
-	c = dialPen(t, srv.URL+"/pen?after=5&boot="+pens.boot)
-	got = readLines(t, c, penKeep+2)
-	c.Close()
-	if got[1] != "l" || len(got) != penKeep+2 {
-		t.Errorf("lost: %q... %d lines", got[:3], len(got))
+func TestPenStateIsReadWhenTheDigitizerOpens(t *testing.T) {
+	old := penStateAtOpen
+	defer func() { penStateAtOpen = old }()
+	// The agent starts while the pen is down at the screen's centre.
+	penStateAtOpen = func(_ *os.File, d *penDecoder) { d.tip, d.pen, d.x, d.y, d.p = true, true, 10483, 7862, 900 }
+	f, _ := os.CreateTemp(t.TempDir(), "event1")
+	defer f.Close()
+	dec := penOpened(f)
+	// The first report changes only Y.
+	dec.feed(pev(evAbs, absY, 7900))
+	s, ok := dec.feed(pev(evSyn, 0, 0))
+	if !ok || s.Flags&1 == 0 || s.Flags&8 != 0 || s.Y < 900 || s.Y > 960 || s.X < 690 || s.X > 720 {
+		t.Errorf("first sample %+v (it must not start at the screen's edge)", s)
 	}
 }
 
@@ -180,19 +161,21 @@ func TestPenDecoderResyncsAfterDrop(t *testing.T) {
 
 func TestReaderStopIsAnnouncedAndReopenedSoon(t *testing.T) {
 	pens = newPenHub()
-	c, _, _ := pens.attach(0, "")
+	c, _ := pens.attach()
+	old := penStateAtOpen
+	defer func() { penStateAtOpen = old }()
+	var mu sync.Mutex
+	opens := []time.Time{}
+	penStateAtOpen = func(*os.File, *penDecoder) {
+		mu.Lock()
+		opens = append(opens, time.Now())
+		mu.Unlock()
+	}
 	path := t.TempDir() + "/event1"
 	if err := os.WriteFile(path, nil, 0o600); err != nil { // reads EOF at once: a reader that stops
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	opens := []time.Time{}
-	go readRaw(path, 1, func(*os.File) {
-		mu.Lock()
-		opens = append(opens, time.Now())
-		mu.Unlock()
-		pens.setDevice(true)
-	}, func() { pens.setDevice(false) }, func(rawEvent) {})
+	startInk(path, "")
 	var lines []string
 	for len(lines) < 4 {
 		select {

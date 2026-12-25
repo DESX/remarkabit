@@ -97,26 +97,28 @@ So on the tablet PenInput does not use the mouse for ink:
    contact's box and more than `keepPx` from the line is left out, and a
    press near recent writing is always the pen.
 
-When the stream fails (replayed on the PC in `tools/rvapps.py`):
+When the stream is not live (replayed in `tools/rvapps.py` against the real
+PenStream.qml and a stand-in QtWebSockets in `tools/preview/`):
 
-- It drops: the stroke is held for 300 ms while PenStream reconnects (after
-  100 ms) and asks for the samples it missed (`after=N`, same agent boot);
-  the stroke goes on with nothing lost or doubled.
-- It stays away, or the agent loses the digitizer (`d 0`): the same stroke
-  goes on by mouse, starting with the buffered mouse points that join the
-  line. A press, release or cancel away from the line does not end it.
-- The mouse is used only while the stream is closed or has no digitizer; a
-  quiet stream (pen away, palm down) is not a failure. While the first
-  connection is being made, the mouse draws nothing.
-- When the stream comes back, a stroke the mouse is drawing goes on from the
-  digitizer only if it starts where the mouse is; otherwise that one ends.
+- The mouse draws, exactly as before the stream: before the first connection,
+  while the agent is down, while it has lost the digitizer (`d 0`), and after
+  a drop. Nothing is replayed, so nothing is drawn twice.
+- A stroke under way when the stream drops goes on by mouse.
+- When the stream is back, a stroke the mouse is drawing goes on from the
+  digitizer if the digitizer has the pen where the mouse is; otherwise that
+  stroke ends. A stroke starts only where the agent marks a tip landing
+  (flag 8), so the rest of a stroke that was not this area's is never drawn.
+- PenStream reconnects 100 ms after a drop (backing off to 2 s).
 - The agent reads the pen's real state when it opens the digitizer and after
   the kernel drops events, so a stroke never starts at a stale point.
 - The eraser end draws nothing. A pen hovering counts as near (blocking finger
-  taps) only over the area and moving more than `penSlop`.
+  taps) only over the area and moving more than `penSlop`; after a stroke it
+  stops counting `nearMs` after the lift.
 
-The agent and the apps speak protocol 2 (numbered samples); deploy them
-together. A new app with an old agent uses the mouse.
+The stream is protocol 1 as before; the `d` lines and flag 8 are additions
+that older apps ignore, and with an older agent (no `d` lines) the app treats
+the digitizer as open and finds stroke starts itself. Each fix above is
+checked by mutation: removing it fails a test.
 
 Evidence: the agent keeps the raw pen and touch events of the last minutes;
 `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&note=why"'` writes
