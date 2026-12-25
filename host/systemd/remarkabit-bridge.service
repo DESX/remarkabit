@@ -4,7 +4,7 @@ Description=remarkabit link bridge
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/opt/remarkabit/rmlink-bridge
+ExecStart=%h/.local/opt/remarkabit/rmlink-bridge -reviews %h/ops/state/reviews
 Restart=always
 RestartSec=3
 

@@ -30,6 +30,10 @@ var appCalls = map[string]time.Duration{
 	"diagram.new":  20 * time.Second,
 	"diagram.undo": 20 * time.Second,
 	"diagram.ask":  150 * time.Second, // handwriting -> text, then the picture
+	"review.list":  20 * time.Second,
+	"review.get":   20 * time.Second,
+	"review.read":  150 * time.Second, // one finding's ink; a note is read by Claude
+	"review.send":  20 * time.Second,
 }
 
 var (

@@ -18,6 +18,13 @@ package main
 //	app.diagram.ask  {target, strokes | text}  -> {text, shown, since}
 //	app.diagram.undo {}                        -> {rev, doc}
 //
+// The review sheet's calls (review.go, docs/review-sheet.md):
+//
+//	app.review.list {}                      -> {reviews, skipped}
+//	app.review.get  {id}                    -> the sheet: its numbered findings
+//	app.review.read {strokes}               -> {mark, note, by}
+//	app.review.send {id, rid, decisions}    -> {saved, file}
+//
 // The reply to diagram.ask is followed with app.chat.reply like any other.
 // Its text never shows the agent's diagram block (shared_agent.go); once the
 // turn is done the block is applied, once, and the reply also carries
@@ -75,6 +82,9 @@ func (b *bridge) handleApp(c *wire.Conn, m wire.Msg) {
 func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 	if strings.HasPrefix(kind, "app.diagram.") {
 		return b.diagramCall(kind, raw)
+	}
+	if strings.HasPrefix(kind, "app.review.") {
+		return reviewCall(kind, raw)
 	}
 	switch kind {
 	case "app.chat.tabs":
@@ -293,13 +303,20 @@ func claudeBin() string {
 const transcribePrompt = `The image file %s shows handwriting written with a pen on a tablet: a short message meant for a coding assistant. Transcribe it exactly. Keep the writer's words, spelling of names and punctuation; join the lines into normal sentences. If a word is unclear, give your best reading. Reply with only the transcribed text, nothing else.`
 
 func transcribe(strokes [][]float64) (string, error) {
+	return askAboutInk(strokes, transcribePrompt)
+}
+
+// askAboutInk saves the strokes as a picture in chatDir and asks Claude about
+// it. prompt has one %s, for the picture's path.
+func askAboutInk(strokes [][]float64, prompt string) (string, error) {
 	if err := checkStrokes(strokes); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(chatDir, 0o700); err != nil {
 		return "", err
 	}
-	path := filepath.Join(chatDir, time.Now().Format("20060102-150405.000")+".png")
+	// newID: several marks may be read at the same moment.
+	path := filepath.Join(chatDir, time.Now().Format("20060102-150405.000")+"-"+newID()+".png")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
@@ -312,15 +329,15 @@ func transcribe(strokes [][]float64) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, claudeBin(), "-p", "--model", "sonnet", "--allowedTools", "Read",
-		"--", fmt.Sprintf(transcribePrompt, path))
+		"--", fmt.Sprintf(prompt, path))
 	cmd.Dir = chatDir
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return "", fmt.Errorf("transcription failed: %v: %s", err, strings.TrimSpace(string(ee.Stderr)))
+			return "", fmt.Errorf("reading the ink failed: %v: %s", err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return "", fmt.Errorf("transcription failed: %v", err)
+		return "", fmt.Errorf("reading the ink failed: %v", err)
 	}
 	text := strings.TrimSpace(string(out))
 	log.Printf("chat: %s -> %q", filepath.Base(path), text)
