@@ -38,9 +38,12 @@ const (
 	inkSegKeep = 8
 	inkRecSize = 16
 	appLogMax  = 1 << 20
+	inkQueue   = 1 << 18 // events held at most while the disk stalls (minutes of writing)
 )
 
 type inkRecorder struct {
+	qmu     sync.Mutex // held only to append or take the queue: the pen's reader never waits for the disk
+	queue   []rawEvent
 	mu      sync.Mutex
 	dir     string
 	offFile string
@@ -49,7 +52,9 @@ type inkRecorder struct {
 	size    int64
 	off     bool
 	failed  bool
-	penSeen bool   // pen events since the apps' lines were last copied
+	penSeen bool  // pen events since the apps' lines were last copied
+	penFrom int64 // ms of the first and last of them
+	penLast int64
 	lastJ   string // timestamp of the last journal line copied
 }
 
@@ -73,15 +78,26 @@ func (r *inkRecorder) checkOff() {
 	r.off = r.offFile != "" && err == nil
 }
 
-// add records one event (from the digitizer and touchscreen readers).
+// add records one event (from the digitizer and touchscreen readers). It only
+// queues it; flush, on its own goroutine, does the disk work.
 func (r *inkRecorder) add(e rawEvent) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.qmu.Lock()
+	if len(r.queue) < inkQueue {
+		r.queue = append(r.queue, e)
+	}
+	r.qmu.Unlock()
+}
+
+// write puts one event in the record (r.mu held).
+func (r *inkRecorder) write(e rawEvent) {
 	if r.off || r.failed {
 		return
 	}
 	if e.Dev == 1 {
-		r.penSeen = true
+		if !r.penSeen {
+			r.penSeen, r.penFrom = true, e.ms()
+		}
+		r.penLast = e.ms()
 	}
 	if r.f == nil || r.size+inkRecSize > inkSegMax {
 		if err := r.rotate(e.ms()); err != nil {
@@ -131,14 +147,34 @@ func (r *inkRecorder) segments() []string {
 func (r *inkRecorder) flush() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.qmu.Lock()
+	q := r.queue
+	r.queue = nil
+	r.qmu.Unlock()
+	for _, e := range q {
+		r.write(e)
+	}
 	if r.w != nil {
 		r.w.Flush()
 	}
 }
 
-// run flushes every 2 s and copies the apps' lines every 30 s of pen use.
+// copyDue: copy the apps' lines when the pen has rested 5 s (journalctl takes a
+// good part of a core for a while, which writing would feel), at most every
+// 30 s; in non-stop writing after 90 s, before the 2 minutes copyAppLines looks back.
+func (r *inkRecorder) copyDue(now, lastCopy int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.penSeen {
+		return false
+	}
+	return now-r.penLast >= 5000 && now-lastCopy >= 30000 || now-r.penFrom >= 90000
+}
+
+// run flushes every 2 s and copies the apps' lines after pen use.
 func (r *inkRecorder) run() {
 	t := time.NewTicker(2 * time.Second)
+	var lastCopy int64
 	for k := 1; ; k++ {
 		<-t.C
 		r.flush()
@@ -151,8 +187,9 @@ func (r *inkRecorder) run() {
 			}
 			r.mu.Unlock()
 		}
-		if k%15 == 0 {
+		if now := time.Now().UnixMilli(); r.copyDue(now, lastCopy) {
 			r.copyAppLines()
+			lastCopy = now
 		}
 	}
 }
@@ -215,6 +252,7 @@ func lineTime(l string) time.Time {
 
 // copyAppLines appends the apps' new lines to app.log (two files of 1 MB).
 func (r *inkRecorder) copyAppLines() {
+	r.flush()
 	r.mu.Lock()
 	if r.off || !r.penSeen {
 		r.mu.Unlock()
@@ -280,6 +318,9 @@ func (r *inkRecorder) appLines(from, to time.Time) []string {
 func (r *inkRecorder) clear() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.qmu.Lock()
+	r.queue = nil
+	r.qmu.Unlock()
 	if r.f != nil {
 		r.w.Flush()
 		r.f.Close()

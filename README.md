@@ -107,7 +107,7 @@ in `lib/ink/README.md`), which tells them apart. AppLoad 0.6 swaps `DisplayMetho
 Before deploying, `make preview APP=<app>` renders the app headless and fails on QML warnings;
 `tools/py tools/rvapps.py` drives pen chat, Diagram, Review and Maze headless against a fake link that fails,
 refuses or loses answers; `cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
-palm-test` checks pen and palm on the tablet (pen chat open); `python3 tools/soak.py 30` runs pen chat
+palm-test` checks pen and palm on the tablet (pen chat open), `latency-test` times the pen (pen chat open, empty pad); `python3 tools/soak.py 30` runs pen chat
 and Diagram for 30 minutes against a local bridge (memory, polling cost; writes `build/soak.json`).
 The bridge and tablet agent are rebuilt and restarted with `make link-install` (also re-provisions
 the tablet over USB; xochitl is not restarted).

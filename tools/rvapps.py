@@ -1,7 +1,7 @@
 """Pen chat, Diagram, Review and Maze against a fake link API that can fail, drop or
 delay calls: checks that nothing written or drawn is lost or sent twice.
 
-    tools/py tools/rvapps.py [diagram|pen|chat|review|maze|all]     (default all)
+    tools/py tools/rvapps.py [diagram|pen|chat|review|ink|maze|all]     (default all)
 
 Each app runs headless (the desktop preview's Qt setup, tools/preview.py) in
 its own process with a throwaway data folder. The fake API answers chat.* and
@@ -473,6 +473,18 @@ def test_pen(data, api):
     check("stream: every digitizer sample of the stroke is kept", b.ev("boardPen.moves") == len(sp) - 1,
           f"moves {b.ev('boardPen.moves')} of {len(sp) - 1}")
     check("stream: one stroke, one item, nothing from the palm", items() == n0 + 1, f"items +{items() - n0}")
+    # Saved and at rest, it is one picture; unsaved (grey) it is segments again.
+    sh = shapes(b)[-1]
+    nseg = len(sh.property("segs").toVariant())
+    b.until(lambda: sh.property("pictured"), 4000)
+    was = sh.property("pictured")
+    sh.setProperty("pending", True)
+    b.pump(100)
+    grey = sh.property("pictured")
+    sh.setProperty("pending", False)
+    b.until(lambda: sh.property("pictured"), 2000)
+    check("diagram: a saved stroke is one picture, an unsaved one is segments",
+          nseg > 20 and was is True and grey is False and sh.property("pictured") is True, f"{nseg} segments, {was} {grey}")
 
     # 2. The agent loses the digitizer mid-stroke ('d 0'): the same stroke goes on by mouse.
     n0 = items()
@@ -1095,6 +1107,128 @@ def test_not_sent(a, data, api, px, py):
     a.close()
 
 
+# ---- lib/ink: finished strokes shown as pictures ---------------------------------------------
+def test_ink(data, api):
+    """The same writing, as segments and as pictures: same stored strokes, same
+    look, and erasing, retracting and drawing go on working. Uses pen chat's pad."""
+    from PySide6.QtCore import QCoreApplication, QEvent, QPointF
+    from inkbench import writing
+    a = App("chat", data, api)
+    a.ev("penInput.streamActive = true")
+    a.until(lambda: a.ev("!!penInput.stream"), 3000)
+    a.ev("penInput.stream.status = 1")
+    a.ev('penInput.stream.textMessageReceived("h 1 1404 1872\\nd 1")')
+    pad = a.r.findChild(a.P.QQuickItem, "ink")
+
+    def sample(x, y, flags):
+        q = pad.mapToScene(QPointF(x, y))
+        a.ev(f'penInput.stream.textMessageReceived("s {time.time() * 1000:.0f} {q.x():.2f} {q.y():.2f} 900 {flags}")')
+
+    def write(strokes, lift=True):
+        for st in strokes:
+            for k, (x, y) in enumerate(st):
+                sample(x, y, 11 if k == 0 else 3)
+            if lift:
+                sample(*st[-1], 2)
+    ids = lambda: json.loads(a.ev("JSON.stringify(ink.strokeIds())"))
+    strokes = lambda: a.ev("JSON.stringify(ink.strokes())")
+    settle = lambda: a.until(lambda: not a.ev("ink._waiting") and not a.ev("!!ink._baking"), 8000)
+
+    def pump(ms):           # processEvents alone never deletes destroyed items
+        a.pump(ms)
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        a.pump(50)
+
+    def shot():
+        pump(150)
+        im = a.v.grabWindow().convertToFormat(P_GRAY)
+        o, c = pad.mapToScene(QPointF(0, 0)), pad.mapToScene(QPointF(pad.width(), pad.height()))
+        rows = [bytes(im.constScanLine(y))[int(o.x()):int(c.x())] for y in range(int(o.y()), min(int(c.y()), im.height()))]
+        return rows
+
+    def differ(p, q):
+        """Ink in one picture with no ink within a pixel of it in the other, and
+        clear differences at the edges (the antialiasing is not identical)."""
+        lost = edge = 0
+        for a_, b_ in ((p, q), (q, p)):
+            for y in range(1, len(a_) - 1):
+                if a_[y] == b_[y]:
+                    continue
+                for x in range(1, len(a_[y]) - 1):
+                    if a_[y][x] < 80 and b_[y][x] > 110:
+                        edge += b_[y][x] - a_[y][x] > 110
+                        lost += min(min(b_[k][x - 1:x + 2]) for k in (y - 1, y, y + 1)) > 110
+        return lost, edge, sum(v < 128 for r in p for v in r)
+
+    from PySide6.QtGui import QImage
+    P_GRAY = QImage.Format_Grayscale8
+    words = writing(420) + [[(300.0, 600.0)], [(320.0, 600.0), (360.0, 640.0)], [(400 + 9 * k, 560 + (k % 2) * 60) for k in range(30)]]
+    for scale in (1.0, 1404 / 1620):        # the preview's size, and the tablet's (AppLoad scales the app)
+        a.r.setTransformOrigin(a.P.QQuickItem.TopLeft)
+        a.r.setScale(scale)
+        a.ev("ink.clear(true)")
+        a.ev("ink.bake = false")
+        write(words)
+        segs, before, n0 = shot(), strokes(), a.ev("ink.items")
+        a.ev("ink.bake = true; ink._bakeNext()")
+        settle()
+        pics, n1 = shot(), a.ev("ink.items")
+        lost, edge, px = differ(segs, pics)
+        tag = f"ink (scale {scale:.3f}): "
+        check(tag + "pictures replace the segments", n1 < 20 and n0 > 400, f"{n0} items, then {n1}")
+        check(tag + "the stored strokes are the same", strokes() == before and len(json.loads(before)) == len(words))
+        check(tag + "they look the same", px > 5000 and lost == 0 and edge < px * 0.015,
+              f"{px} ink pixels, {lost} moved more than a pixel, {edge} edge pixels differ")
+    a.r.setScale(1.0)
+
+    # Taking strokes away, or part of one, after they became pictures.
+    n = len(words)
+    a.ev("ink.removeStrokes([ink.strokeIds()[0]], true)")
+    check("ink: one pictured stroke removed, the rest stay", len(ids()) == n - 1 and a.ev("ink.strokeCount") == n - 1)
+    a.ev("ink.clear(true)")
+    check("ink: clear leaves nothing behind", min(min(r[10:-10]) for r in shot()[10:-10]) > 190 and
+          a.ev("ink.items") == 0 and a.ev("ink._pixels") == 0, f"{a.ev('ink.items')} items, {a.ev('ink._pixels')} px")
+    write([words[-1]])
+    settle()
+    got = a.ev("(() => { const p = ink._donePts[0], ids = {}; for (let i = 10; i < 15; i++) ids[p[i].tag] = true; return ink.retract(ids, 60000); })()")
+    check("ink: retract works on a pictured stroke", got == 5 and len(json.loads(strokes())[0]) == 50 and a.ev("ink.items") == 25,
+          f"removed {got}, {a.ev('ink.items')} items")
+    settle()
+    check("ink: ...and it becomes a picture again", a.ev("ink.items") == 1)
+
+    # Never while the pen is down; erased while its picture is being drawn.
+    a.ev("ink.clear(true)")
+    a.ev("ink.bake = false")
+    write([words[0]])
+    write([words[1]], lift=False)
+    a.ev("ink.bake = true; ink._bakeNext()")
+    a.pump(900)
+    check("ink: nothing is swapped while the pen is down", a.ev("ink.items") == 120, f"{a.ev('ink.items')} items")
+    sample(*words[1][-1], 2)
+    a.ev("ink._bakeNext()")
+    under_way = a.ev("!!ink._baking")
+    a.ev("ink.clear(true)")
+    pump(700)
+    check("ink: cleared while its picture is drawn: nothing comes back", under_way and a.ev("ink.items") == 0 and len(kids(pad)) == 0, f"{len(kids(pad))} items left")
+
+    # Too big a stroke, or a picture that cannot be drawn: the segments stay.
+    a.ev("ink.bakeMaxPixels = 100")
+    write([words[0]])
+    settle()
+    check("ink: a stroke over the size limit stays segments", a.ev("ink.items") == 60, f"{a.ev('ink.items')} items")
+    a.ev("ink.clear(true); ink.bakeMaxPixels = 1.5e6")
+    write([words[0]])
+    a.ev("ink._bakeNext(); ink._baking.pic.source = 'data:image/svg+xml,broken'")
+    a.until(lambda: not a.ev("!!ink._baking"), 3000)
+    pump(300)
+    check("ink: a picture that fails leaves the segments", a.ev("ink.items") == 60 and len(kids(pad)) == 60, f"{a.ev('ink.items')} items")
+    a.P.problems[:] = [w for w in a.P.problems if "broken" not in w and "Error decoding" not in w]
+
+
+def kids(pad):
+    return [c for c in pad.childItems()[0].childItems()]
+
+
 # ---- maze -----------------------------------------------------------------------------------
 def test_maze(data, api):
     os.makedirs(data + "/remarkabit", exist_ok=True)
@@ -1568,7 +1702,7 @@ def run_one(name):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
     api = serve()
-    {"diagram": test_diagram, "pen": test_pen, "chat": test_chat,
+    {"diagram": test_diagram, "pen": test_pen, "chat": test_chat, "ink": test_ink,
      "review": lambda d, a: (test_review(d, a), test_review_more(d, a)), "maze": test_maze}[name](data, api)
     import preview as P
     warns = [w for w in P.problems]
@@ -1583,6 +1717,6 @@ if __name__ == "__main__":
         run_one(which)
     # One after another: side by side, a loaded machine makes timing checks flaky.
     bad = 0
-    for n in ("diagram", "pen", "chat", "review", "maze"):
+    for n in ("diagram", "pen", "chat", "review", "ink", "maze"):
         bad |= subprocess.run([sys.executable, "-I", os.path.abspath(__file__), n]).returncode
     sys.exit(1 if bad else 0)
