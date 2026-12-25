@@ -41,8 +41,7 @@ keep() {
 		rm -f "$OLD.tmp"
 		ln "$CUR" "$OLD.tmp" && mv -f "$OLD.tmp" "$OLD" || return 1
 	fi
-	mv -f "$TRYING" "$CUR" || return 1
-	sync
+	mv -f "$TRYING" "$CUR"
 }
 
 try() {
@@ -62,6 +61,7 @@ try() {
 			if keep; then
 				rm -f "$OK"
 				result "updated"
+				sync
 				wait "$pid"
 				exit $? # the service starts again, with the new agent in place
 			fi

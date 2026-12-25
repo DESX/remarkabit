@@ -3,7 +3,7 @@
 # launcher (device/agent-run.sh) and agents built for this processor, no tablet. Every
 # scenario has its own throwaway HOME, port and "service" (a loop, as systemd would do),
 # and they run side by side. A power cut is kill -9 of the launcher and the agent at once.
-#   test-update.sh [scenarios|cuts]    one half only (they can run at the same time); default both
+#   test-update.sh [scenarios|cuts|full]    one half only (they can run at the same time), or the full disk; default both
 set -euo pipefail
 part=${1:-all}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +26,7 @@ head -c 3000000 "$bin/B" >"$bin/half"
 cp "$bin/B" "$bin/holed"; dd if=/dev/zero of="$bin/holed" bs=1M seek=1 count=1 conv=notrunc status=none   # code wiped, frame intact
 cp "$(type -P true)" "$bin/true"
 
-fail() { echo "FAIL $name: $*"; for l in service.log bridge.log out; do echo "--- $l"; tail -15 "$HOME/$l" 2>/dev/null; done; exit 1; }
+fail() { echo "FAIL $name: $*"; for l in service.log bridge.log out; do echo "--- $l"; tail -15 "$HOME/$l" 2>/dev/null || true; done; [[ -z ${box:-} ]] || docker logs $box 2>&1 | tail -15; exit 1; }
 pass() { echo "PASS $*"; }
 
 # setup NAME PORT: a home with a paired agent A; TRIAL and MIN seconds and SHELL_ may be set before.
@@ -64,7 +64,12 @@ update() { "$bin/rmctl" update-agent --force "$1" >"$HOME/out" 2>&1; }
 # in_place X: X is the installed program, whole, and nothing of a trial is left
 in_place() {
   [[ $(sha "$dir/rmlink-agent") == "$(sha "$bin/$1")" ]] || fail "installed agent is not $1"
-  local left; left=$(cd "$dir" && ls -A | grep -vxE 'rmlink-agent(\.old)?|update-result' || true)
+  local left i
+  for i in $(seq 100); do # the launcher tidies up right after the swap
+    left=$(cd "$dir" && ls -A | grep -vxE 'rmlink-agent(\.old)?|update-result' || true)
+    [[ -n $left ]] || break
+    sleep 0.1
+  done
   [[ -z $left ]] || fail "left over: $left"
 }
 
@@ -182,8 +187,9 @@ t_full() { # a 40 MB file system in a container, really full
   setup full 19108; power_cut
   box=rmlink-update-test-$$; echo $box >"$top/box"
   sed -i "s|RMLINK_DIR=[^ ]*|RMLINK_DIR=/small|" "$HOME/service.sh"
+  local shell=(); [[ $BB != busybox* ]] || shell=(-v "$(type -P busybox):/usr/bin/busybox:ro")
   docker run -d --rm --name $box --network host --user "$(id -u):$(id -g)" --tmpfs "/small:exec,size=40m,uid=$(id -u),mode=755" \
-    -v "$top:$top" -v "$here/..:$here/..:ro" ubuntu:24.04 bash -c "cp $bin/A /small/rmlink-agent && exec bash $HOME/service.sh" >/dev/null
+    "${shell[@]}" -v "$top:$top" -v "$here/..:$here/..:ro" ubuntu:24.04 bash -c "cp $bin/A /small/rmlink-agent && exec bash $HOME/service.sh" >/dev/null
   in_box() { docker exec $box sh -c "$1"; }
   sum_is() { [[ $(in_box 'sha256sum </small/rmlink-agent' | cut -d' ' -f1) == "$(sha "$bin/$1")" ]] || fail "installed agent is not $1"; }
   wait_for A
@@ -267,6 +273,7 @@ pids=()
 run() { ( "$@" ) & pids+=($!); }
 settle() { local j bad=0; for j in "${pids[@]}"; do wait "$j" || bad=1; done; pids=(); [[ $bad == 0 ]] || { echo "some update tests FAILED"; exit 1; }; }
 
+if [[ $part == full ]]; then run t_full; settle; echo "update tests passed (full)"; exit; fi
 if [[ $part != cuts ]]; then
 run t_good
 run t_refused
