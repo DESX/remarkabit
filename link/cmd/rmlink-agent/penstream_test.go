@@ -128,20 +128,6 @@ func TestPenDecoderEraserLeaves(t *testing.T) {
 	}
 }
 
-func TestRingKeepsNewest(t *testing.T) {
-	r := newRing(4)
-	for i := 0; i < 10; i++ {
-		r.add(rawEvent{Sec: int64(i)})
-	}
-	evs := r.since(0)
-	if len(evs) != 4 || evs[0].Sec != 6 || evs[3].Sec != 9 {
-		t.Errorf("%+v", evs)
-	}
-	if len(r.since(8000)) != 2 {
-		t.Error("since")
-	}
-}
-
 func TestPenDecoderResyncsAfterDrop(t *testing.T) {
 	d := newPenDecoder(20966, 15725)
 	d.resync = func(d *penDecoder) { d.tip = false; d.p = 0 } // the device says: tip up

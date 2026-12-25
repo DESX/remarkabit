@@ -120,10 +120,20 @@ that older apps ignore, and with an older agent (no `d` lines) the app treats
 the digitizer as open and finds stroke starts itself. Each fix above is
 checked by mutation: removing it fails a test.
 
-Evidence: the agent keeps the raw pen and touch events of the last minutes;
-`ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&note=why"'` writes
-them, the pen samples and strokes made from them, and the apps' own log lines
-for the same time to `/home/root/.local/state/remarkabit/inklog/`.
+Evidence: the agent records every raw pen and touch event on the tablet's
+disk (`/home/root/.local/state/remarkabit/inkrec/`: 8 segments of 2 MB, about
+13 minutes of steady writing, the oldest dropped), and copies the apps' own
+pen lines from xochitl's small journal next to them, so a complaint can be
+explained afterwards, also after a restart or reboot, without writing it
+again. It stays on the tablet: nothing of it goes over the link.
+
+- Dump a window: `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&at=2026-12-25T00:38:00Z&note=why"'`
+  (`at` defaults to now) writes the raw events, the pen samples and strokes
+  made from them, and the apps' lines to `.../remarkabit/inklog/` (newest 20).
+- Clear it all: `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?clear=1"'`
+  (or remove the `inkrec` and `inklog` folders).
+- Turn it off: `ssh rm2 'touch /home/root/.config/remarkabit/no-inkrec'`
+  (within 10 s; remove the file to turn it on again).
 
 ## Checking it
 

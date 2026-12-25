@@ -1,8 +1,8 @@
 package main
 
 // The pen, read from the digitizer directly and streamed to the apps over a
-// loopback WebSocket (/pen on the app API), plus a ring buffer of the raw pen
-// and touch events for evidence (/inklog).
+// loopback WebSocket (/pen on the app API). The raw pen and touch events are
+// also recorded on disk for evidence (inkrec.go, /inklog).
 //
 // Why: xochitl hands the pen to apps as mouse events, and a palm on the screen
 // moves, presses and releases that same mouse. Qt then cancels or restarts the
@@ -22,14 +22,11 @@ package main
 // app uses the mouse while the stream is not live.
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,38 +52,6 @@ type rawEvent struct {
 }
 
 func (e rawEvent) ms() int64 { return e.Sec*1000 + int64(e.Usec)/1000 }
-
-// ring keeps the newest events.
-type ring struct {
-	mu  sync.Mutex
-	buf []rawEvent
-	n   int // events added in all
-}
-
-func newRing(size int) *ring { return &ring{buf: make([]rawEvent, size)} }
-
-func (r *ring) add(e rawEvent) {
-	r.mu.Lock()
-	r.buf[r.n%len(r.buf)] = e
-	r.n++
-	r.mu.Unlock()
-}
-
-// since returns the kept events at or after ms, oldest first.
-func (r *ring) since(ms int64) []rawEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	k := min(r.n, len(r.buf))
-	out := make([]rawEvent, 0, k)
-	for i := r.n - k; i < r.n; i++ {
-		if e := r.buf[i%len(r.buf)]; e.ms() >= ms {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-var inkRing = newRing(300000)
 
 // penDecoder turns digitizer events into samples, one per SYN_REPORT.
 type penDecoder struct {
@@ -440,82 +405,20 @@ func decodeRaw(r io.Reader, dev uint8, f func(rawEvent)) error {
 // startInk follows the pen (stream and ring) and the touchscreen (ring only:
 // touch never reaches a stroke).
 func startInk(penPath, touchPath string) {
+	go inkRec.run()
 	if penPath != "" {
 		var dec *penDecoder
 		go readRaw(penPath, 1, func(f *os.File) {
 			dec = penOpened(f)
 			pens.setDevice(true)
 		}, func() { pens.setDevice(false) }, func(e rawEvent) {
-			inkRing.add(e)
+			inkRec.add(e)
 			if s, ok := dec.feed(e); ok {
 				pens.send(s)
 			}
 		})
 	}
 	if touchPath != "" {
-		go readRaw(touchPath, 2, nil, nil, inkRing.add)
+		go readRaw(touchPath, 2, nil, nil, inkRec.add)
 	}
-}
-
-// serveInkLog is /inklog?sec=N: writes the last N seconds (default 300) of raw
-// pen and touch events, the pen samples and strokes made from them, and the
-// apps' own log lines, to a file under ~/.local/state/remarkabit/inklog/.
-func serveInkLog(w http.ResponseWriter, r *http.Request) {
-	sec, _ := strconv.Atoi(r.URL.Query().Get("sec"))
-	if sec <= 0 || sec > 3600 {
-		sec = 300
-	}
-	note := r.URL.Query().Get("note")
-	now := time.Now()
-	from := now.Add(-time.Duration(sec) * time.Second)
-	evs := inkRing.since(from.UnixMilli())
-	dir := "/home/root/.local/state/remarkabit/inklog"
-	if d := os.Getenv("RMLINK_INKLOG_DIR"); d != "" {
-		dir = d
-	}
-	os.MkdirAll(dir, 0o700)
-	path := filepath.Join(dir, now.UTC().Format("20060102-150405")+".txt")
-	f, err := os.Create(path)
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	defer f.Close()
-	fmt.Fprintf(f, "# remarkabit ink log %s, last %d s, note %q\n", now.UTC().Format(time.RFC3339), sec, note)
-	fmt.Fprintf(f, "# dev 1 = pen (event1), 2 = touch (event2); time = kernel ms (UTC epoch)\n")
-	dec := newPenDecoder(0, 0)
-	strokes, samples, inStroke, strokeN := 0, 0, false, 0
-	for _, e := range evs {
-		fmt.Fprintf(f, "e %d %d %d %d %d\n", e.Dev, e.ms(), e.Typ, e.Code, e.Val)
-		if e.Dev != 1 {
-			continue
-		}
-		if s, ok := dec.feed(e); ok {
-			samples++
-			fmt.Fprintln(f, s.line())
-			tip := s.Flags&1 != 0
-			if tip {
-				strokeN++
-			}
-			if tip && !inStroke {
-				strokes++
-				inStroke, strokeN = true, 1
-				fmt.Fprintf(f, "# stroke %d down at %.0f,%.0f\n", strokes, s.X, s.Y)
-			} else if !tip && inStroke {
-				inStroke = false
-				fmt.Fprintf(f, "# stroke %d up: %d samples\n", strokes, strokeN)
-			}
-		}
-	}
-	// The apps' own lines (pen chat, Diagram, maze) for the same time.
-	out, _ := exec.Command("journalctl", "-u", "xochitl", "--no-pager", "-o", "short-precise",
-		"--since", "@"+strconv.FormatInt(from.Unix(), 10)).Output()
-	for _, l := range strings.Split(string(out), "\n") {
-		if strings.Contains(l, "[remarkabit]") {
-			fmt.Fprintln(f, "j "+l)
-		}
-	}
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "file": path, "events": len(evs), "pen samples": samples, "strokes": strokes})
 }
