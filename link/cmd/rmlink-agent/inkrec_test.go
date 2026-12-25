@@ -21,6 +21,9 @@ func TestInkRecordKeepsNewestAndSurvivesRestart(t *testing.T) {
 	total := perSeg*(inkSegKeep+3) + 10 // more than the record keeps
 	for i := int64(0); i < total; i++ {
 		r.add(recEv(1_000_000+i, 1))
+		if i%4096 == 0 {
+			r.flush() // the agent does this every 2 s
+		}
 	}
 	r.flush()
 	if n := len(r.segments()); n != inkSegKeep {
@@ -35,6 +38,47 @@ func TestInkRecordKeepsNewestAndSurvivesRestart(t *testing.T) {
 	}
 	if old := r2.since(0, 1_000_000+perSeg); len(old) != 0 {
 		t.Errorf("events older than the kept segments came back: %d", len(old))
+	}
+}
+
+// The pen's reader must not wait while the record is busy with the disk.
+func TestInkRecordAddNeverWaitsForTheDisk(t *testing.T) {
+	r := newInkRecorder(filepath.Join(t.TempDir(), "inkrec"), "")
+	r.mu.Lock() // a flush or rotation under way
+	done := make(chan bool)
+	go func() {
+		for i := int64(0); i < 1000; i++ {
+			r.add(recEv(1000+i, 1))
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("add waited for the disk")
+	}
+	r.mu.Unlock()
+	if got := r.since(0, 1e12); len(got) != 1000 {
+		t.Fatalf("%d events recorded", len(got))
+	}
+}
+
+func TestInkRecordCopiesAppLinesInAPause(t *testing.T) {
+	r := newInkRecorder(filepath.Join(t.TempDir(), "inkrec"), "")
+	if r.copyDue(1e9, 0) {
+		t.Error("due without the pen")
+	}
+	for ms := int64(1_000_000); ms <= 1_010_000; ms += 500 {
+		r.add(recEv(ms, 1))
+	}
+	r.flush()
+	for _, c := range []struct {
+		now, last int64
+		want      bool
+	}{{1_011_000, 0, false}, {1_015_000, 0, true}, {1_015_000, 1_000_000, false}, {1_089_000, 1_088_000, false}, {1_090_000, 1_088_000, true}} {
+		if got := r.copyDue(c.now, c.last); got != c.want {
+			t.Errorf("now %d, last copy %d: %v", c.now, c.last, got)
+		}
 	}
 }
 

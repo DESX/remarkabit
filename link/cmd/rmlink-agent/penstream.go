@@ -412,10 +412,11 @@ func startInk(penPath, touchPath string) {
 			dec = penOpened(f)
 			pens.setDevice(true)
 		}, func() { pens.setDevice(false) }, func(e rawEvent) {
-			inkRec.add(e)
+			// The app first: ink waits for nothing.
 			if s, ok := dec.feed(e); ok {
 				pens.send(s)
 			}
+			inkRec.add(e)
 		})
 	}
 	if touchPath != "" {
