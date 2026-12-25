@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeTmux: list-panes prints $D/panes; capture-pane prints $D/screen, or
@@ -268,5 +269,45 @@ func TestSendLongTextShownAsPaste(t *testing.T) {
 	}
 	if !promptShowing("x\n────────────\n❯ a very long wo\n  rd here\n────────────\n", "a very long word here") {
 		t.Error("a word split by wrapping")
+	}
+}
+
+// 2026-12-24: a send looked once, 300 ms after typing, gave up, and left the
+// text in the box, where it stopped every later send.
+func TestSendWaitsForSlowDrawing(t *testing.T) {
+	d := verified(t)
+	must(t, os.WriteFile(d+"/screen.1", []byte(idleScreen), 0o644))
+	must(t, os.WriteFile(d+"/screen.4", []byte(typed("writing test")), 0o644))
+	if _, err := Send("@1", "writing test"); err != nil || !strings.HasSuffix(keysSent(d), "Enter\n") {
+		t.Errorf("err %v keys %q", err, keysSent(d))
+	}
+}
+
+func TestSendFinishesItsOwnLeftover(t *testing.T) {
+	d := verified(t)
+	must(t, os.WriteFile(d+"/screen", []byte(typed("\u00a0writing test")), 0o644))
+	if _, err := Send("@1", "writing test"); err != nil {
+		t.Fatal(err)
+	}
+	if k := keysSent(d); strings.Contains(k, "writing") || strings.Count(k, "Enter") != 1 {
+		t.Errorf("keys %q: want Enter alone", k)
+	}
+	if _, err := Send("@1", "something else"); !errors.Is(err, ErrDraft) {
+		t.Errorf("another text over a draft: %v", err)
+	}
+}
+
+func TestSendClearsOnlyItsOwnText(t *testing.T) {
+	old := drawWait
+	drawWait = 200 * time.Millisecond
+	defer func() { drawWait = old }()
+	for box, cleared := range map[string]bool{"\u00a0writing te": true, "writing test and my own words": false, "mine": false} {
+		d := verified(t)
+		must(t, os.WriteFile(d+"/screen.1", []byte("❯ writing test\n"+idleScreen), 0o644))
+		must(t, os.WriteFile(d+"/screen.2", []byte("❯ writing test\n"+typed(box)), 0o644))
+		_, err := Send("@1", "writing test")
+		if k := keysSent(d); !errors.Is(err, ErrChanged) || strings.Contains(k, "Enter") || strings.Contains(k, "C-u") != cleared {
+			t.Errorf("box %q: err %v keys %q, want cleared %v", box, err, k, cleared)
+		}
 	}
 }

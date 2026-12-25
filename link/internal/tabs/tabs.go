@@ -66,6 +66,8 @@ var (
 	// enterDelay separates the literal text from Enter: Claude Code treats a
 	// burst of characters as a paste and wants it to settle before submit.
 	enterDelay = 300 * time.Millisecond
+	// drawWait is how long Send waits for the typed text to appear.
+	drawWait = 6 * time.Second
 )
 
 func defaultClaudeDir() string {
@@ -329,24 +331,37 @@ func Send(target, text string) (time.Time, error) {
 	switch {
 	case menuShowing(plain):
 		return time.Time{}, ErrPrompt
-	case draftShowing(scr):
+	case draftShowing(scr) && !promptShowing(undimScreen(scr), text):
 		return time.Time{}, ErrDraft
 	case busyShowing(plain) || p.Sess.Status == "busy":
 		return time.Time{}, ErrBusy
-	case !promptShowing(undimScreen(scr), ""):
-		return time.Time{}, ErrChanged
 	}
 	sent := time.Now()
-	if _, err := tmux("send-keys", "-t", p.ID, "-l", "--", text); err != nil {
-		return time.Time{}, err
+	// The box may already hold exactly this text, left by a send that was
+	// not confirmed: then only Enter is missing.
+	if !promptShowing(undimScreen(scr), text) {
+		if !promptShowing(undimScreen(scr), "") {
+			return time.Time{}, ErrChanged
+		}
+		if _, err := tmux("send-keys", "-t", p.ID, "-l", "--", text); err != nil {
+			return time.Time{}, err
+		}
+		time.Sleep(enterDelay)
 	}
-	time.Sleep(enterDelay)
-	scr, err = captureEsc(p.ID)
-	scr = undimScreen(scr)
+	// A tab with a long conversation can take more than a second to draw what
+	// was typed, so look until the text is there, not once.
+	for stop := time.Now().Add(drawWait); ; time.Sleep(100 * time.Millisecond) {
+		scr, err = captureEsc(p.ID)
+		scr = undimScreen(scr)
+		if err != nil || menuShowing(scr) || promptShowing(scr, text) || time.Now().After(stop) {
+			break
+		}
+	}
 	if err != nil || menuShowing(scr) || !promptShowing(scr, text) {
-		// Leave the text for the person to see; clear it only if it is still
-		// in the input box and nothing else is showing.
-		if err == nil && !menuShowing(scr) && strings.Contains(scr, "❯ "+text[:min(len(text), 20)]) {
+		// Clear the box only if all it holds is (part of) what was typed
+		// here; otherwise it is somebody's own text.
+		saveScreen(scr)
+		if err == nil && !menuShowing(scr) && partlyTyped(scr, text) {
 			tmux("send-keys", "-t", p.ID, "C-u")
 		}
 		return time.Time{}, ErrChanged
@@ -357,30 +372,55 @@ func Send(target, text string) (time.Time, error) {
 	return sent, nil
 }
 
-// promptShowing: the input box ("❯ ..." between rules, near the bottom) holds
-// exactly text ("" for empty). A long text wraps onto the following lines.
+// promptShowing: the input box holds exactly text ("" for empty).
 func promptShowing(screen, text string) bool {
+	got, ok := boxText(screen)
+	if ok && len(text) >= pasteMin && pastedRe.MatchString(got) {
+		return true // Claude Code shows a long text typed at once as a paste
+	}
+	return ok && got == strings.Join(strings.Fields(text), "") // wrapping may split words
+}
+
+// partlyTyped: the input box holds text, or the beginning of it, and nothing else.
+func partlyTyped(screen, text string) bool {
+	got, ok := boxText(screen)
+	return ok && got != "" && strings.HasPrefix(strings.Join(strings.Fields(text), ""), got)
+}
+
+// boxText is what the input box ("❯ ..." between rules, near the bottom)
+// holds, without white space (a long text wraps onto the following lines, and
+// a no-break space follows the ❯). false if no input box is showing.
+func boxText(screen string) (string, bool) {
 	lines := lastLines(screen, 30)
 	for i := len(lines) - 1; i >= 0; i-- {
-		l := strings.TrimRight(lines[i], " ")
-		if !strings.HasPrefix(strings.TrimLeft(l, " "), "❯") {
+		l := strings.TrimLeft(lines[i], " ")
+		if !strings.HasPrefix(l, "❯") {
 			continue
 		}
 		if i == 0 || !ruleRe.MatchString(lines[i-1]) {
-			return false // a ❯ that is not the input box (a menu cursor)
+			return "", false // a ❯ that is not the input box (a menu cursor)
 		}
-		got := strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(l, " "), "❯"))
+		got := strings.TrimPrefix(l, "❯")
 		for j := i + 1; j < len(lines) && !ruleRe.MatchString(lines[j]); j++ {
-			got += " " + strings.TrimSpace(lines[j])
+			got += " " + lines[j]
 		}
-		got = strings.Join(strings.Fields(got), "")
-		if len(text) >= pasteMin && pastedRe.MatchString(got) {
-			return true // Claude Code shows a long text typed at once as a paste
-		}
-		return got == strings.Join(strings.Fields(text), "") // wrapping may split words
+		return strings.Join(strings.Fields(got), ""), true
 	}
-	return false
+	return "", false
 }
+
+// failedScreen keeps the last screen on which a send was given up, so that the
+// reason can be found afterwards. It can hold private text: owner only.
+var failedScreen = ""
+
+func saveScreen(screen string) {
+	if failedScreen != "" {
+		os.WriteFile(failedScreen, []byte(screen), 0o600)
+	}
+}
+
+// KeepFailedScreen sets the file for the last screen that stopped a send.
+func KeepFailedScreen(path string) { failedScreen = path }
 
 // Claude Code shows a long text that arrives at once as "[Pasted text #N]"
 // or "[Pasted text #N +M lines]" (whitespace removed here).
