@@ -118,3 +118,33 @@ func TestDrawing(t *testing.T) {
 		t.Errorf("prompt: %s", p)
 	}
 }
+
+func TestPictureKindAndSVGSafety(t *testing.T) {
+	png1 := []byte("\x89PNG\r\n\x1a\n....")
+	cases := []struct {
+		name, ext, body string
+		ok              bool
+	}{
+		{"png", ".png", string(png1), true},
+		{"svg named png", ".png", `<svg xmlns="http://www.w3.org/2000/svg"/>`, false},
+		{"png named jpg", ".jpg", string(png1), false},
+		{"plain svg", ".svg", `<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="5" height="5"/><use href="#g"/></svg>`, true},
+		{"text: image", ".svg", `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="text:/etc/passwd"/></svg>`, false},
+		{"local image", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><image href="/home/u/.ssh/id.png"/></svg>`, false},
+		{"data uri", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA"/></svg>`, false},
+		{"css url", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(/x.png)"/></svg>`, false},
+		{"style import", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><style>@import "x.css";</style></svg>`, false},
+		{"style url", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url('file:///etc/x')}</style></svg>`, false},
+		{"entity", ".svg", `<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>`, false},
+		{"xinclude", ".svg", `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="#a"/></svg>`, false},
+		{"script", ".svg", `<svg xmlns="http://www.w3.org/2000/svg"><script>x</script></svg>`, false},
+		{"not svg", ".svg", `<html/>`, false},
+		{"garbage", ".svg", `<svg`, false},
+	}
+	for _, c := range cases {
+		_, err := pictureKind([]byte(c.body), c.ext)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err %v", c.name, err)
+		}
+	}
+}

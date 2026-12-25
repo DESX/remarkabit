@@ -752,11 +752,15 @@ func renderDiagram() (string, error) {
 		return "", err
 	}
 	svg := filepath.Join(diagramDir(), "current.svg")
-	if err := writeAtomic(svg, []byte(diagramSVG(d))); err != nil {
+	doc := []byte(diagramSVG(d))
+	if err := svgSafe(doc); err != nil {
+		return "", fmt.Errorf("diagram picture: %w", err)
+	}
+	if err := writeAtomic(svg, doc); err != nil {
 		return "", err
 	}
 	out := filepath.Join(diagramDir(), "current.png")
-	if err := convertPicture(svg, out); err != nil {
+	if err := convertPicture("msvg", svg, out); err != nil {
 		return "", err
 	}
 	return out, nil

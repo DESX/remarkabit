@@ -18,9 +18,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image/png"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -128,13 +130,27 @@ type pictureStore struct {
 
 var pictures = &pictureStore{ids: map[string]string{}}
 
-// add converts path (if not done already) and returns its picture.
+// add converts path (if not done already) and returns its picture. The file
+// is opened once, by its resolved path, re-checked, read into memory and
+// checked by content (not by name); the conversion reads that copy only.
 func (ps *pictureStore) add(path string) (picture, error) {
-	st, err := os.Stat(path)
+	home, _ := os.UserHomeDir()
+	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return picture{}, err
 	}
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", path, st.Size(), st.ModTime().UnixNano())))
+	if err := allowedPicture(real, home); err != nil {
+		return picture{}, err
+	}
+	b, err := readLimited(real, maxPictureBytes)
+	if err != nil {
+		return picture{}, err
+	}
+	kind, err := pictureKind(b, filepath.Ext(real))
+	if err != nil {
+		return picture{}, fmt.Errorf("%s: %w", filepath.Base(real), err)
+	}
+	h := sha256.Sum256(b)
 	id := hex.EncodeToString(h[:12])
 	pic := picture{ID: id, Name: filepath.Base(path)}
 	ps.mu.Lock()
@@ -149,8 +165,14 @@ func (ps *pictureStore) add(path string) (picture, error) {
 	}
 	out := filepath.Join(dir, id+".png")
 	if _, err := os.Stat(out); err != nil {
-		if err := convertPicture(path, out); err != nil {
+		src := filepath.Join(dir, id+".src")
+		if err := os.WriteFile(src, b, 0o600); err != nil {
 			return picture{}, err
+		}
+		err := convertPicture(kind, src, out)
+		os.Remove(src)
+		if err != nil {
+			return picture{}, fmt.Errorf("%s: %w", filepath.Base(path), err)
 		}
 	}
 	ps.mu.Lock()
@@ -159,14 +181,158 @@ func (ps *pictureStore) add(path string) (picture, error) {
 	return pic, nil
 }
 
-// convertPicture writes path as a greyscale 8-bit PNG on white that fits the
-// tablet's screen (app coordinates, 1540 x 1900 at most).
-func convertPicture(path, out string) error {
+func readLimited(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > max {
+		return nil, errors.New("not a regular file of at most 25 MB")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err == nil && int64(len(b)) > max {
+		err = errors.New("larger than 25 MB")
+	}
+	return b, err
+}
+
+// pictureKind is the ImageMagick coder for b, from its content, which must
+// agree with the file's extension. An SVG must be self-contained (svgSafe).
+func pictureKind(b []byte, ext string) (string, error) {
+	ext = strings.ToLower(ext)
+	var kind string
+	switch {
+	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")):
+		kind = "png"
+	case bytes.HasPrefix(b, []byte{0xff, 0xd8, 0xff}):
+		kind = "jpeg"
+	case bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")):
+		kind = "gif"
+	case len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		kind = "webp"
+	case ext == ".svg":
+		if err := svgSafe(b); err != nil {
+			return "", err
+		}
+		return "msvg", nil
+	default:
+		return "", errors.New("not a PNG, JPEG, GIF, WebP or SVG image")
+	}
+	want := map[string]string{".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif", ".webp": "webp"}[ext]
+	if want != kind {
+		return "", fmt.Errorf("a %s image named %s", kind, ext)
+	}
+	return kind, nil
+}
+
+// svgSafe: b is an SVG document that refers to nothing outside itself: no
+// DOCTYPE or entities, no processing instructions but the XML declaration, no
+// href but to "#fragment", no url() but url(#fragment), no CSS @import, no
+// script, foreignObject or XInclude.
+func svgSafe(b []byte) error {
+	d := xml.NewDecoder(bytes.NewReader(b))
+	d.Strict = true
+	d.Entity = map[string]string{}
+	root := ""
+	inStyle := 0
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("not a well-formed SVG: %v", err)
+		}
+		switch t := tok.(type) {
+		case xml.Directive:
+			return errors.New("SVG with a DOCTYPE or entity")
+		case xml.ProcInst:
+			if t.Target != "xml" {
+				return errors.New("SVG with a processing instruction")
+			}
+		case xml.StartElement:
+			name := strings.ToLower(t.Name.Local)
+			if root == "" {
+				if name != "svg" {
+					return errors.New("not an SVG")
+				}
+				root = name
+			}
+			switch name {
+			case "script", "foreignobject", "include", "iframe", "object", "embed", "audio", "video", "feimage":
+				return fmt.Errorf("SVG with <%s>", t.Name.Local)
+			case "style":
+				inStyle++
+			}
+			if strings.Contains(strings.ToLower(t.Name.Space), "xinclude") {
+				return errors.New("SVG with XInclude")
+			}
+			for _, a := range t.Attr {
+				an := strings.ToLower(a.Name.Local)
+				v := strings.TrimSpace(a.Value)
+				if an == "href" || an == "src" {
+					if !strings.HasPrefix(v, "#") {
+						return fmt.Errorf("SVG refers to %q", short(v))
+					}
+				}
+				if err := cssSafe(v); err != nil {
+					return err
+				}
+			}
+		case xml.EndElement:
+			if strings.EqualFold(t.Name.Local, "style") && inStyle > 0 {
+				inStyle--
+			}
+		case xml.CharData:
+			if inStyle > 0 {
+				if err := cssSafe(string(t)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if root == "" {
+		return errors.New("not an SVG")
+	}
+	return nil
+}
+
+var urlRe = regexp.MustCompile(`(?i)url\(\s*['"]?([^'")\s]*)`)
+
+func cssSafe(v string) error {
+	if strings.Contains(strings.ToLower(v), "@import") {
+		return errors.New("SVG style imports a file")
+	}
+	for _, m := range urlRe.FindAllStringSubmatch(v, -1) {
+		if !strings.HasPrefix(m[1], "#") {
+			return fmt.Errorf("SVG refers to %q", short(m[1]))
+		}
+	}
+	return nil
+}
+
+func short(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "…"
+	}
+	return s
+}
+
+// convertPicture writes the image in path (of ImageMagick coder kind, checked
+// by pictureKind) as a greyscale 8-bit PNG on white that fits the tablet's
+// screen (app coordinates, 1540 x 1900 at most). The coder is named
+// explicitly, so ImageMagick never guesses from the name or content.
+func convertPicture(kind, path, out string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	in := path + "[0]" // first frame of a GIF or WebP animation
-	args := []string{}
-	if strings.EqualFold(filepath.Ext(path), ".svg") {
+	in := kind + ":" + path + "[0]" // first frame of a GIF or WebP animation
+	args := []string{"-limit", "width", "16000", "-limit", "height", "16000", "-limit", "area", "128MP"}
+	if kind == "msvg" {
 		args = append(args, "-density", "144")
 		in = "msvg:" + path // ImageMagick's own SVG reader: no external programs
 	}
@@ -177,7 +343,7 @@ func convertPicture(path, out string) error {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		os.Remove(out + ".part")
-		return fmt.Errorf("converting %s: %v: %s", filepath.Base(path), err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("converting: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return os.Rename(out+".part", out)
 }
