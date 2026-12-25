@@ -301,6 +301,10 @@ var ErrCommand = errors.New("tabs: text starts with / ! or #, which Claude Code 
 // appeared, or the input box does not show the text): Enter is not pressed.
 var ErrChanged = errors.New("tabs: the tab changed while typing; nothing was sent")
 
+// ErrNotReady is returned by Send when the screen shows no empty input box to
+// type into (nothing was typed).
+var ErrNotReady = errors.New("tabs: the tab does not show an empty input box")
+
 // Send types text literally into the target's Claude pane and presses Enter.
 // It returns the moment just before typing, to pass to LatestReply as since.
 // It fails closed: it types only into a pane verified to run Claude Code (a
@@ -341,7 +345,7 @@ func Send(target, text string) (time.Time, error) {
 	// not confirmed: then only Enter is missing.
 	if !promptShowing(undimScreen(scr), text) {
 		if !promptShowing(undimScreen(scr), "") {
-			return time.Time{}, ErrChanged
+			return time.Time{}, ErrNotReady // nothing typed: no empty input box
 		}
 		if _, err := tmux("send-keys", "-t", p.ID, "-l", "--", text); err != nil {
 			return time.Time{}, err

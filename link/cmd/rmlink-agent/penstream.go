@@ -1,8 +1,8 @@
 package main
 
 // The pen, read from the digitizer directly and streamed to the apps over a
-// loopback WebSocket (/pen on the app API), plus a ring buffer of the raw pen
-// and touch events for evidence (/inklog).
+// loopback WebSocket (/pen on the app API). The raw pen and touch events are
+// also recorded on disk for evidence (inkrec.go, /inklog).
 //
 // Why: xochitl hands the pen to apps as mouse events, and a palm on the screen
 // moves, presses and releases that same mouse. Qt then cancels or restarts the
@@ -12,20 +12,21 @@ package main
 // pen: a stroke drawn from it cannot be cut by a hand.
 //
 // Stream (text frames, one or more lines each):
-//   h 1 <screen w> <screen h>                 on connect
+//   h 1 <screen w> <screen h>                 on connect, then "d <0|1>"
 //   s <ms> <x> <y> <pressure> <flags>         one pen report (screen pixels,
 //                                             portrait); flags 1 tip down,
-//                                             2 in range, 4 eraser end
+//                                             2 in range, 4 eraser end,
+//                                             8 the stroke starts here
+//   d <0|1>                                   the digitizer closed / opened
+// Apps from before "d" ignore it. Nothing is replayed after a reconnect: an
+// app uses the mouse while the stream is not live.
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,43 +53,11 @@ type rawEvent struct {
 
 func (e rawEvent) ms() int64 { return e.Sec*1000 + int64(e.Usec)/1000 }
 
-// ring keeps the newest events.
-type ring struct {
-	mu  sync.Mutex
-	buf []rawEvent
-	n   int // events added in all
-}
-
-func newRing(size int) *ring { return &ring{buf: make([]rawEvent, size)} }
-
-func (r *ring) add(e rawEvent) {
-	r.mu.Lock()
-	r.buf[r.n%len(r.buf)] = e
-	r.n++
-	r.mu.Unlock()
-}
-
-// since returns the kept events at or after ms, oldest first.
-func (r *ring) since(ms int64) []rawEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	k := min(r.n, len(r.buf))
-	out := make([]rawEvent, 0, k)
-	for i := r.n - k; i < r.n; i++ {
-		if e := r.buf[i%len(r.buf)]; e.ms() >= ms {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-var inkRing = newRing(300000)
-
 // penDecoder turns digitizer events into samples, one per SYN_REPORT.
 type penDecoder struct {
 	maxX, maxY          float64
 	x, y, p             int32
-	tip, near, rubber   bool
+	tip, pen, rubber    bool
 	sawTouchKey         bool
 	lastX, lastY, lastP int32
 	lastFlags           int
@@ -134,10 +103,9 @@ func (d *penDecoder) feed(e rawEvent) (penSample, bool) {
 		case btnTouch:
 			d.tip, d.sawTouchKey = e.Val != 0, true
 		case btnToolPen:
-			d.near = e.Val != 0
+			d.pen = e.Val != 0
 		case btnToolRubber:
 			d.rubber = e.Val != 0
-			d.near = d.near || d.rubber
 		}
 	case evAbs:
 		switch e.Code {
@@ -167,16 +135,19 @@ func (d *penDecoder) feed(e rawEvent) (penSample, bool) {
 		if tip {
 			flags |= 1
 		}
-		if d.near || tip {
+		if d.pen || d.rubber || tip {
 			flags |= 2
 		}
 		if d.rubber {
 			flags |= 4
 		}
-		if d.started && d.x == d.lastX && d.y == d.lastY && d.p == d.lastP && flags == d.lastFlags {
+		if tip && d.lastFlags&1 == 0 {
+			flags |= 8 // the tip just landed (not when the stroke was already under way at open)
+		}
+		if d.started && d.x == d.lastX && d.y == d.lastY && d.p == d.lastP && flags&^8 == d.lastFlags {
 			return penSample{}, false
 		}
-		d.started, d.lastX, d.lastY, d.lastP, d.lastFlags = true, d.x, d.y, d.p, flags
+		d.started, d.lastX, d.lastY, d.lastP, d.lastFlags = true, d.x, d.y, d.p, flags&^8
 		// rM2: the digitizer's X runs along the screen's height (bottom to top), Y along its width.
 		return penSample{
 			T:     e.ms(),
@@ -219,11 +190,11 @@ func keysDown(f *os.File) ([96]byte, bool) {
 	return bits, true
 }
 
-func resyncFrom(f *os.File) func(d *penDecoder) {
+func resyncFrom(f *os.File, why string) func(d *penDecoder) {
 	return func(d *penDecoder) {
 		if bits, ok := keysDown(f); ok {
 			on := func(k int) bool { return bits[k/8]&(1<<(k%8)) != 0 }
-			d.tip, d.near, d.rubber = on(btnTouch), on(btnToolPen) || on(btnToolRubber), on(btnToolRubber)
+			d.tip, d.pen, d.rubber = on(btnTouch), on(btnToolPen), on(btnToolRubber)
 		} else {
 			d.tip = false // when in doubt, the tip is up: never ink the air
 		}
@@ -236,24 +207,47 @@ func resyncFrom(f *os.File) func(d *penDecoder) {
 		if v, ok := absValue(f, absPressure); ok {
 			d.p = v
 		}
-		log.Printf("ink: pen events dropped by the kernel; resynced (tip %v)", d.tip)
+		log.Printf("ink: %s; read the pen's state (tip %v)", why, d.tip)
 	}
+}
+
+// penStateAtOpen reads the pen's state into a new decoder (a var for tests).
+var penStateAtOpen = func(f *os.File, d *penDecoder) { resyncFrom(f, "the digitizer opened")(d) }
+
+// penOpened makes the decoder for a newly opened digitizer.
+func penOpened(f *os.File) *penDecoder {
+	dec := newPenDecoder(absMax(f, absX), absMax(f, absY))
+	// The pen may already be down: start from its real state, not zeros.
+	penStateAtOpen(f, dec)
+	if dec.tip {
+		dec.lastFlags = 1 // a stroke under way: its next sample is not a start
+	}
+	dec.resync = resyncFrom(f, "pen events dropped by the kernel")
+	return dec
 }
 
 // penHub hands every sample to every connected app.
 type penHub struct {
 	mu      sync.Mutex
 	clients map[chan string]bool
+	device  bool
 }
 
-var pens = &penHub{clients: map[chan string]bool{}}
+var pens = newPenHub()
 
-func (h *penHub) add() chan string {
-	c := make(chan string, 8192)
+func newPenHub() *penHub { return &penHub{clients: map[chan string]bool{}} }
+
+// attach adds a client and returns its greeting (hello and digitizer state).
+func (h *penHub) attach() (chan string, string) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := make(chan string, 8192)
 	h.clients[c] = true
-	h.mu.Unlock()
-	return c
+	dev := "d 0"
+	if h.device {
+		dev = "d 1"
+	}
+	return c, fmt.Sprintf("h 1 %d %d\n%s", screenW, screenH, dev)
 }
 
 func (h *penHub) remove(c chan string) {
@@ -265,19 +259,37 @@ func (h *penHub) remove(c chan string) {
 	h.mu.Unlock()
 }
 
-func (h *penHub) send(line string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *penHub) fanout(line string) {
 	for c := range h.clients {
 		select {
 		case c <- line:
 		default:
-			// Far behind (8192 reports, ~40 s of writing): cut it off rather than
-			// lose samples silently; the app reconnects and says so.
+			// Far behind (8192 lines, ~16 s of writing): cut it off rather than
+			// lose samples silently; the app uses the mouse until it reconnects.
 			log.Printf("pen stream: a client is too slow; closing it")
 			delete(h.clients, c)
 			close(c)
 		}
+	}
+}
+
+func (h *penHub) send(s penSample) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.fanout(s.line())
+}
+
+func (h *penHub) setDevice(up bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.device == up {
+		return
+	}
+	h.device = up
+	if up {
+		h.fanout("d 1")
+	} else {
+		h.fanout("d 0")
 	}
 }
 
@@ -290,7 +302,7 @@ func servePen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	c := pens.add()
+	c, hello := pens.attach()
 	defer pens.remove(c)
 	go func() { // the app closing is seen as a read error
 		for {
@@ -300,7 +312,7 @@ func servePen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	if err := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("h 1 %d %d", screenW, screenH))); err != nil {
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(hello)); err != nil {
 		return
 	}
 	for line := range c {
@@ -326,23 +338,33 @@ func servePen(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// readRaw follows a device for as long as the agent runs, handing each event to f.
-func readRaw(path string, dev uint8, opened func(*os.File), f func(rawEvent)) {
+// readRaw follows a device for as long as the agent runs, handing each event
+// to f. It reopens the device soon after an error (100 ms, backing off to 2 s).
+func readRaw(path string, dev uint8, opened func(*os.File), closed func(), f func(rawEvent)) {
 	var lastErr string
+	wait := 100 * time.Millisecond
 	for {
 		file, err := os.Open(path)
 		if err == nil {
+			t0 := time.Now()
 			if opened != nil {
 				opened(file)
 			}
 			err = decodeRaw(file, dev, f)
 			file.Close()
+			if closed != nil {
+				closed()
+			}
+			if time.Since(t0) > 5*time.Second {
+				wait = 100 * time.Millisecond
+			}
 		}
 		if err != nil && err.Error() != lastErr {
 			log.Printf("ink: %s: %v", path, err)
 			lastErr = err.Error()
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(wait)
+		wait = min(2*wait, 2*time.Second)
 	}
 }
 
@@ -383,79 +405,20 @@ func decodeRaw(r io.Reader, dev uint8, f func(rawEvent)) error {
 // startInk follows the pen (stream and ring) and the touchscreen (ring only:
 // touch never reaches a stroke).
 func startInk(penPath, touchPath string) {
+	go inkRec.run()
 	if penPath != "" {
 		var dec *penDecoder
-		go readRaw(penPath, 1, func(f *os.File) { dec = newPenDecoder(absMax(f, absX), absMax(f, absY)); dec.resync = resyncFrom(f) }, func(e rawEvent) {
-			inkRing.add(e)
+		go readRaw(penPath, 1, func(f *os.File) {
+			dec = penOpened(f)
+			pens.setDevice(true)
+		}, func() { pens.setDevice(false) }, func(e rawEvent) {
+			inkRec.add(e)
 			if s, ok := dec.feed(e); ok {
-				pens.send(s.line())
+				pens.send(s)
 			}
 		})
 	}
 	if touchPath != "" {
-		go readRaw(touchPath, 2, nil, inkRing.add)
+		go readRaw(touchPath, 2, nil, nil, inkRec.add)
 	}
-}
-
-// serveInkLog is /inklog?sec=N: writes the last N seconds (default 300) of raw
-// pen and touch events, the pen samples and strokes made from them, and the
-// apps' own log lines, to a file under ~/.local/state/remarkabit/inklog/.
-func serveInkLog(w http.ResponseWriter, r *http.Request) {
-	sec, _ := strconv.Atoi(r.URL.Query().Get("sec"))
-	if sec <= 0 || sec > 3600 {
-		sec = 300
-	}
-	note := r.URL.Query().Get("note")
-	now := time.Now()
-	from := now.Add(-time.Duration(sec) * time.Second)
-	evs := inkRing.since(from.UnixMilli())
-	dir := "/home/root/.local/state/remarkabit/inklog"
-	if d := os.Getenv("RMLINK_INKLOG_DIR"); d != "" {
-		dir = d
-	}
-	os.MkdirAll(dir, 0o700)
-	path := filepath.Join(dir, now.UTC().Format("20060102-150405")+".txt")
-	f, err := os.Create(path)
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	defer f.Close()
-	fmt.Fprintf(f, "# remarkabit ink log %s, last %d s, note %q\n", now.UTC().Format(time.RFC3339), sec, note)
-	fmt.Fprintf(f, "# dev 1 = pen (event1), 2 = touch (event2); time = kernel ms (UTC epoch)\n")
-	dec := newPenDecoder(0, 0)
-	strokes, samples, inStroke, strokeN := 0, 0, false, 0
-	for _, e := range evs {
-		fmt.Fprintf(f, "e %d %d %d %d %d\n", e.Dev, e.ms(), e.Typ, e.Code, e.Val)
-		if e.Dev != 1 {
-			continue
-		}
-		if s, ok := dec.feed(e); ok {
-			samples++
-			fmt.Fprintln(f, s.line())
-			tip := s.Flags&1 != 0
-			if tip {
-				strokeN++
-			}
-			if tip && !inStroke {
-				strokes++
-				inStroke, strokeN = true, 1
-				fmt.Fprintf(f, "# stroke %d down at %.0f,%.0f\n", strokes, s.X, s.Y)
-			} else if !tip && inStroke {
-				inStroke = false
-				fmt.Fprintf(f, "# stroke %d up: %d samples\n", strokes, strokeN)
-			}
-		}
-	}
-	// The apps' own lines (pen chat, Diagram, maze) for the same time.
-	out, _ := exec.Command("journalctl", "-u", "xochitl", "--no-pager", "-o", "short-precise",
-		"--since", "@"+strconv.FormatInt(from.Unix(), 10)).Output()
-	for _, l := range strings.Split(string(out), "\n") {
-		if strings.Contains(l, "[remarkabit]") {
-			fmt.Fprintln(f, "j "+l)
-		}
-	}
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "file": path, "events": len(evs), "pen samples": samples, "strokes": strokes})
 }

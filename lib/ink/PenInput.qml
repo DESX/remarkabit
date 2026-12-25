@@ -21,10 +21,13 @@
 // point is inside it, it is visible, and no other item (a dialog, a card) is on
 // top there.
 //
-// Without the stream (the desktop preview, an agent too old to stream, or a
-// stream that stays silent while the pen draws) the mouse is used, under the
-// same rule: no retraction; during a stroke only a sample inside a touch
-// contact's region and away from the line is left out.
+// Whenever the stream is not live (the desktop preview, an agent too old to
+// stream, before it connects, after it drops, while the agent has lost the
+// digitizer) the mouse is used, as before the stream: no retraction; during a
+// stroke only a sample inside a touch contact's region and away from the line
+// is left out. A stroke the stream drops mid-way goes on by mouse; one the
+// mouse is drawing when the stream comes back goes on from the digitizer if
+// the digitizer has the pen where the mouse is.
 import QtQuick
 import "PenState.js" as PenState
 
@@ -49,8 +52,12 @@ MouseArea {
     property int lingerMs: 300          // a lifted contact's region stays this long
     property real keepPx: 80            // mouse fallback: a sample this close to the line is always kept
 
-    property bool testStream: false     // tests: samples come from _streamSample() calls
-    readonly property bool streaming: testStream || !acceptTouch && streamLoader.item !== null && streamLoader.item.live && !_streamSilent
+    // The digitizer stream (PenStream). Strokes come from it while it is live
+    // (connected, and the agent has the digitizer); otherwise from the mouse.
+    property var stream: streamLoader.item
+    property alias streamActive: streamLoader.active   // tests turn it on in the preview
+    readonly property bool streaming: !acceptTouch && !!stream && stream.live
+    property real penSlop: 10           // px a hovering pen must move to count as near (a parked one jitters)
 
     preventStealing: true
     acceptedButtons: Qt.LeftButton
@@ -68,54 +75,59 @@ MouseArea {
     // ---- the stream -------------------------------------------------------------
     Loader {
         id: streamLoader
-        // Not in the headless desktop preview (no digitizer, no QtWebSockets).
+        // Not in the headless desktop preview (no digitizer), unless a test turns it on.
         active: !pen.acceptTouch && Qt.platform.pluginName !== "offscreen"
         source: "PenStream.qml"
     }
     Connections {
-        target: streamLoader.item
+        target: pen.stream
         ignoreUnknownSignals: true
         function onSample(t, x, y, p, flags) { pen._streamSample(t, x, y, p, flags); }
         function onLiveChanged() {
-            // The stream went away mid-stroke: the stroke goes on by mouse, not cut.
-            if (!streamLoader.item.live && pen._sDown) {
+            const live = pen.stream.live;
+            if (pen.debug) console.log("[remarkabit] pen stream " + (live ? "live" : "down"));
+            pen._sFresh = live;
+            if (live) return;
+            // The stream went away mid-stroke: the same stroke goes on by mouse.
+            if (pen._sDown) {
                 pen._sDown = false;
-                pen._sTip = false;
-                console.log("[remarkabit] pen stream closed mid-stroke after " + pen._sSamples + " samples: the stroke goes on by mouse");
+                console.log("[remarkabit] pen stream down mid-stroke after " + pen._sSamples + " samples: the stroke goes on by mouse");
                 liftTimer.restart();
             }
-            if (pen.debug) console.log("[remarkabit] pen stream " + (streamLoader.item.live ? "live" : "down"));
+            pen._sTip = false;
+            pen._sEraser = false;
         }
     }
 
     property bool _sTip: false          // the digitizer says the tip is down
     property bool _sDown: false         // ...and the stroke is this PenInput's
+    property bool _sEraser: false
+    property bool _sFresh: false        // (re)connected, no sample yet: a tip may be mid-stroke
     property int _sSamples: 0           // samples of the current stroke from the digitizer
     property int _sMouse: 0             // Qt mouse moves seen during it (evidence only)
-    property bool _streamSilent: false  // the pen drew by mouse while the stream said nothing
-    property real _sLastT: 0            // when the stream last sent anything (hover too)
-    property int _mouseSinceStream: 0   // pen-like mouse moves since then
-    property real _mouseDownT: 0
+    property real _hovX: -1e9
+    property real _hovY: -1e9
 
     function _streamSample(t, sx, sy, p, flags) {
         const tip = (flags & 1) !== 0;
-        _sLastT = Date.now();
-        _mouseSinceStream = 0;
-        if (_streamSilent) { _streamSilent = false; console.log("[remarkabit] pen stream speaks again: using it"); }
-        if (flags & 2) _seen();
-        if (tip && !_sTip) {            // tip down
+        const q = pen.mapFromItem(null, sx, sy);
+        const fresh = _sFresh;
+        _sFresh = false;
+        if (!tip && (flags & 2) && q.x >= 0 && q.y >= 0 && q.x <= width && q.y <= height &&
+            (Math.abs(q.x - _hovX) > penSlop || Math.abs(q.y - _hovY) > penSlop)) {
+            // Hovering over the area and moving: near (a parked pen jitters in place).
+            _hovX = q.x; _hovY = q.y;
+            _seen();
+        }
+        // A stroke starts where the agent says so (flag 8); an older agent
+        // does not mark it, and then a tip seen first right after connecting
+        // may be mid-stroke.
+        const start = tip && (pen.stream && pen.stream.marks ? (flags & 8) !== 0 : !_sTip && !fresh);
+        if (start) {
             _sTip = true;
-            _streamSilent = false;
-            silentTimer.stop();
-            const q = pen.mapFromItem(null, sx, sy);
-            // A stroke the mouse fallback began a moment ago is this one: carry it on.
-            if (_down && !_sDown && Date.now() - _mouseDownT < 250) {
-                _sDown = true; _sSamples = 1; _sMouse = 0;
-                if (debug) console.log("[remarkabit] pen stroke begun by mouse goes on from the digitizer");
-                _deliver(false, q.x, q.y);
-                return;
-            }
+            _sEraser = (flags & 4) !== 0;
             if (_down && !_sDown) _finish("a new stroke from the digitizer");
+            if (_sEraser) { if (debug) console.log("[remarkabit] eraser end down: not inked"); return; }
             if (!_owns(sx, sy, q)) return;
             _sDown = true;
             _down = true;
@@ -128,13 +140,31 @@ MouseArea {
             _deliver(true, q.x, q.y);
             return;
         }
+        if (tip && !_sTip) {
+            // Mid-stroke (after a reconnect, or the agent started while the pen
+            // was down): it carries on the stroke the mouse is drawing if it is
+            // where that one is; otherwise it is not drawn until the tip lifts.
+            _sTip = true;
+            _sEraser = (flags & 4) !== 0;
+            if (_down && !_sDown && !_sEraser && Math.abs(q.x - _lastX) <= keepPx && Math.abs(q.y - _lastY) <= keepPx) {
+                _sDown = true;
+                _sSamples = 1;
+                _sMouse = 0;
+                liftTimer.stop();
+                if (debug) console.log("[remarkabit] pen stroke drawn by mouse goes on from the digitizer");
+                _deliver(false, q.x, q.y);
+            } else if (_down && !_sDown) {
+                _finish("the digitizer has the pen elsewhere");
+            }
+            return;
+        }
         if (!tip && _sTip) {            // tip up
             _sTip = false;
+            _sEraser = false;
             if (_sDown) _streamUp("lifted");
             return;
         }
         if (_sDown) {
-            const q = pen.mapFromItem(null, sx, sy);
             _sSamples++;
             moves++;
             _deliver(false, q.x, q.y);
@@ -144,6 +174,7 @@ MouseArea {
     function _streamUp(how) {
         _sDown = false;
         _down = false;
+        _seen();                        // near for nearMs more, then not (a pen lifted away stops sending)
         if (debug) console.log("[remarkabit] pen up (" + how + ", digitizer): " + _sSamples +
                                " samples from the digitizer, all inked; " + _sMouse + " Qt mouse moves meanwhile");
         pen.up();
@@ -169,19 +200,6 @@ MouseArea {
             if (a === pen || a === pen.parent) return true;
         if (debug) console.log("[remarkabit] pen stroke at " + Math.round(q.x) + "," + Math.round(q.y) + " is not this area's: something is on top");
         return deepest === null;
-    }
-
-    // A stream that is connected but silent while the pen clearly draws (by
-    // mouse) is not trusted: fall back to the mouse until it speaks again.
-    Timer {
-        id: silentTimer
-        interval: 300
-        // Only when the stream said nothing at all (not even hover) for 2 s
-        // while the mouse moved like a pen: a pen in range always sends hover.
-        onTriggered: if (!pen._sTip && Date.now() - pen._sLastT > 2000 && pen._mouseSinceStream >= 20) {
-            pen._streamSilent = true;
-            console.log("[remarkabit] pen stream silent while the pen draws: using the mouse");
-        }
     }
 
     // ---- touch contacts ----------------------------------------------------------
@@ -270,10 +288,7 @@ MouseArea {
     }
 
     onPressed: (m) => {
-        if (streaming) {
-            if (m.source === Qt.MouseEventNotSynthesized && !_sTip) silentTimer.restart();
-            return;                     // the stream has (or will have) this stroke
-        }
+        if (streaming) return;          // the stream has (or will have) this stroke
         const isPen = acceptTouch || (m.source === Qt.MouseEventNotSynthesized &&
                                       (!inPalmRegion(m.x, m.y) || _nearWriting(m.x, m.y)));
         if (!isPen) { m.accepted = false; return; }
@@ -281,16 +296,12 @@ MouseArea {
         moves = 0; rejected = 0; _why = {};
         _down = true;
         _seen();
-        _mouseDownT = Date.now();
         if (debug) console.log("[remarkabit] pen down " + Math.round(m.x) + "," + Math.round(m.y) + " (mouse)");
         _deliver(true, m.x, m.y);
     }
     onPositionChanged: (m) => {
         if (streaming) {
-            if (m.source === Qt.MouseEventNotSynthesized) {
-                if (_sDown) _sMouse++;
-                _mouseSinceStream++;
-            }
+            if (_sDown && m.source === Qt.MouseEventNotSynthesized) _sMouse++;
             return;
         }
         if (!acceptTouch && m.source !== Qt.MouseEventNotSynthesized) {

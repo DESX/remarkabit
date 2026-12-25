@@ -6,6 +6,8 @@ package main
 //
 //	app.chat.tabs  {}                                        -> {tabs: [Tab]}
 //	app.chat.send  {target, strokes: [[x,y,x,y,...]], mode}  -> {text, shown, since}
+//	               with refusals: true, a send that was not typed also answers
+//	               {notSent: code, error, tab, text, shown} (see sendCode)
 //	app.chat.reply {target, sent, since, wait, have}         -> {state, text, pictures, question?, diagram?}
 //	app.chat.image {id}                                      -> {png (base64), w, h}
 //	app.chat.answer {target, n, question}                    -> {}
@@ -95,10 +97,15 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
-		if err := checkTarget(req.Target); err != nil {
-			return nil, err
+		v, err := once("chat.send", req.Rid, func() (any, error) { return chatSend(req) })
+		var ns *notSent
+		if req.Refusals && errors.As(err, &ns) {
+			if req.Tab == "" { // not for every try of a waiting message
+				log.Printf("chat: not sent to %s (%s): %v", req.Target, ns.Code, ns.err)
+			}
+			return ns, nil
 		}
-		return once("chat.send", req.Rid, func() (any, error) { return chatSend(req) })
+		return v, err
 
 	case "app.chat.reply":
 		var req struct {
@@ -190,18 +197,26 @@ func (b *bridge) appCall(kind string, raw json.RawMessage) (any, error) {
 	return nil, fmt.Errorf("unknown app call %q", kind)
 }
 
+// errNoTab: the target is not a Claude Code tab that exists right now.
+var errNoTab = errors.New("no Claude tab")
+
 // Only Claude Code tabs that exist right now can be written to.
 func checkTarget(target string) error {
+	_, err := findTab(target)
+	return err
+}
+
+func findTab(target string) (tabs.Tab, error) {
 	all, err := tabs.List()
 	if err != nil {
-		return err
+		return tabs.Tab{}, err
 	}
 	for _, t := range all {
 		if t.Target == target && t.Claude {
-			return nil
+			return t, nil
 		}
 	}
-	return fmt.Errorf("no Claude tab %q", target)
+	return tabs.Tab{}, fmt.Errorf("%w %q", errNoTab, target)
 }
 
 // checkStrokes: at least one point, every number finite and on (or near) the
@@ -375,53 +390,118 @@ func servedQuestion(target string) (tabs.Question, bool) {
 type chatSendReq struct {
 	Target  string      `json:"target"`
 	Strokes [][]float64 `json:"strokes"`
-	Text    string      `json:"text"` // already text (tests, or a typed fallback)
+	Text    string      `json:"text"` // already text (a retry of a send that was read but not typed, or tests)
 	Mode    string      `json:"mode"` // "write" (default) or "draw"
 	Size    []float64   `json:"size"` // the drawing area, w and h (draw mode)
 	Rid     string      `json:"rid"`  // the app's id for this send: a retry gets the first result
+	// Tab, if given, must still be the tab's name: a message that waited must
+	// not land in another tab that got the same window id (tmux reuses them).
+	Tab string `json:"tab"`
+	// Refusals: the app understands notSent answers. Older apps take any ok
+	// answer as sent, so they keep getting an error.
+	Refusals bool `json:"refusals"`
 }
 
-// chatSend is chat.send: handwriting (read on this PC), a drawing, or text,
-// typed into the tab.
-func chatSend(req chatSendReq) (any, error) {
-	text := strings.TrimSpace(req.Text)
-	shown := ""
-	if req.Mode == "draw" {
-		if len(req.Strokes) == 0 {
-			return nil, errors.New("nothing drawn")
-		}
-		d, err := saveDrawing(req.Strokes, req.Size)
-		if err != nil {
-			return nil, err
-		}
-		shown = fmt.Sprintf("(a drawing, %d strokes)", len(req.Strokes))
-		if text != "" { // a note with the drawing
-			shown = text + " " + shown
-			text = text + "\n\n" + d.prompt()
-		} else {
-			text = d.prompt()
-		}
-	} else if text == "" {
-		if len(req.Strokes) == 0 {
-			return nil, errors.New("nothing written")
-		}
-		var err error
-		if text, err = transcribe(req.Strokes); err != nil {
-			return nil, err
+// notSent is a send that failed before Enter was pressed, as the app gets it:
+// why (Code, for the app's own plain words), and what was read, so that a
+// retry need not read the handwriting again.
+type notSent struct {
+	Code  string `json:"notSent"`
+	Why   string `json:"error"`
+	Tab   string `json:"tab"` // the tab's name now
+	Text  string `json:"text"`
+	Shown string `json:"shown"`
+	err   error
+}
+
+func (n *notSent) Error() string { return n.Why }
+func (n *notSent) Unwrap() error { return n.err }
+
+// sendCode names the reasons a send was refused; "" for any other error (the
+// app cannot tell then whether it was sent).
+func sendCode(err error) string {
+	for _, c := range []struct {
+		err  error
+		code string
+	}{
+		{tabs.ErrBusy, "busy"},         // the agent is working
+		{tabs.ErrDraft, "draft"},       // unsent text in the tab's input box
+		{tabs.ErrPrompt, "prompt"},     // the tab shows a menu or question
+		{tabs.ErrNotReady, "notready"}, // no empty input box on the screen
+		{tabs.ErrChanged, "changed"},   // the screen changed while typing
+		{tabs.ErrCommand, "command"},   // starts with / ! #
+		{tabs.ErrNotClaude, "gone"},
+		{errNoTab, "gone"},
+		{errUnread, "unread"}, // the handwriting could not be read
+	} {
+		if errors.Is(err, c.err) {
+			return c.code
 		}
 	}
-	if text == "" {
-		return nil, errors.New("could not read the writing")
+	return ""
+}
+
+var errUnread = errors.New("could not read the writing")
+
+// chatSend is chat.send: handwriting (read on this PC), a drawing, or text,
+// typed into the tab. An error with a sendCode comes as a *notSent.
+func chatSend(req chatSendReq) (any, error) {
+	var tab tabs.Tab
+	text, shown := "", ""
+	refused := func(err error) error {
+		code := sendCode(err)
+		if code == "" {
+			return err
+		}
+		return &notSent{Code: code, Why: err.Error(), Tab: tab.Name, Text: text, Shown: shown, err: err}
+	}
+	tab, err := findTab(req.Target)
+	if err != nil {
+		return nil, refused(err)
+	}
+	if req.Tab != "" && req.Tab != tab.Name {
+		return nil, refused(fmt.Errorf("%w %q named %q any more", errNoTab, req.Target, req.Tab))
+	}
+	if text, shown, err = chatText(req); err != nil {
+		return nil, refused(err)
 	}
 	since, err := tabs.Send(req.Target, text)
 	if err != nil {
-		return nil, err
+		return nil, refused(err)
 	}
 	log.Printf("chat: sent %d characters to %s", len(text), req.Target)
-	if shown == "" {
-		shown = text
-	}
 	return map[string]any{"text": text, "shown": shown, "since": since.UnixMilli()}, nil
+}
+
+// chatText is what to type for a send, and how the app shows it.
+func chatText(req chatSendReq) (text, shown string, err error) {
+	text = strings.TrimSpace(req.Text)
+	if req.Mode == "draw" {
+		if len(req.Strokes) == 0 {
+			return "", "", errors.New("nothing drawn")
+		}
+		d, err := saveDrawing(req.Strokes, req.Size)
+		if err != nil {
+			return "", "", err
+		}
+		shown = fmt.Sprintf("(a drawing, %d strokes)", len(req.Strokes))
+		if text != "" { // a note with the drawing
+			return text + "\n\n" + d.prompt(), text + " " + shown, nil
+		}
+		return d.prompt(), shown, nil
+	}
+	if text == "" {
+		if len(req.Strokes) == 0 {
+			return "", "", errors.New("nothing written")
+		}
+		if text, err = transcribe(req.Strokes); err != nil {
+			return "", "", fmt.Errorf("%w: %v", errUnread, err)
+		}
+		if text == "" {
+			return "", "", errUnread
+		}
+	}
+	return text, text, nil
 }
 
 // safeAppCall is appCall, with a panic turned into an error for that call

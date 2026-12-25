@@ -311,3 +311,22 @@ func TestSendClearsOnlyItsOwnText(t *testing.T) {
 		}
 	}
 }
+
+// Unsent text in the tab's input box is never typed over or cleared, busy or not.
+func TestSendLeavesADraftAlone(t *testing.T) {
+	for _, foot := range []string{"  footer", "  esc to interrupt"} {
+		d := verified(t)
+		must(t, os.WriteFile(d+"/screen", []byte("out\n────────────\n❯ half a thought\n────────────\n"+foot+"\n"), 0o644))
+		if _, err := Send("@1", "hello"); !errors.Is(err, ErrDraft) || keysSent(d) != "" {
+			t.Errorf("err %v keys %q", err, keysSent(d))
+		}
+	}
+}
+
+func TestSendNotReady(t *testing.T) {
+	d := verified(t)
+	must(t, os.WriteFile(d+"/screen", []byte("redrawing\n"), 0o644))
+	if _, err := Send("@1", "hello"); !errors.Is(err, ErrNotReady) || keysSent(d) != "" {
+		t.Errorf("err %v keys %q", err, keysSent(d))
+	}
+}

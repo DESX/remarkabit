@@ -97,10 +97,43 @@ So on the tablet PenInput does not use the mouse for ink:
    contact's box and more than `keepPx` from the line is left out, and a
    press near recent writing is always the pen.
 
-Evidence: the agent keeps the raw pen and touch events of the last minutes;
-`ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&note=why"'` writes
-them, the pen samples and strokes made from them, and the apps' own log lines
-for the same time to `/home/root/.local/state/remarkabit/inklog/`.
+When the stream is not live (replayed in `tools/rvapps.py` against the real
+PenStream.qml and a stand-in QtWebSockets in `tools/preview/`):
+
+- The mouse draws, exactly as before the stream: before the first connection,
+  while the agent is down, while it has lost the digitizer (`d 0`), and after
+  a drop. Nothing is replayed, so nothing is drawn twice.
+- A stroke under way when the stream drops goes on by mouse.
+- When the stream is back, a stroke the mouse is drawing goes on from the
+  digitizer if the digitizer has the pen where the mouse is; otherwise that
+  stroke ends. A stroke starts only where the agent marks a tip landing
+  (flag 8), so the rest of a stroke that was not this area's is never drawn.
+- PenStream reconnects 100 ms after a drop (backing off to 2 s).
+- The agent reads the pen's real state when it opens the digitizer and after
+  the kernel drops events, so a stroke never starts at a stale point.
+- The eraser end draws nothing. A pen hovering counts as near (blocking finger
+  taps) only over the area and moving more than `penSlop`; after a stroke it
+  stops counting `nearMs` after the lift.
+
+The stream is protocol 1 as before; the `d` lines and flag 8 are additions
+that older apps ignore, and with an older agent (no `d` lines) the app treats
+the digitizer as open and finds stroke starts itself. Each fix above is
+checked by mutation: removing it fails a test.
+
+Evidence: the agent records every raw pen and touch event on the tablet's
+disk (`/home/root/.local/state/remarkabit/inkrec/`: 8 segments of 2 MB, about
+13 minutes of steady writing, the oldest dropped), and copies the apps' own
+pen lines from xochitl's small journal next to them, so a complaint can be
+explained afterwards, also after a restart or reboot, without writing it
+again. It stays on the tablet: nothing of it goes over the link.
+
+- Dump a window: `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&at=2026-12-25T00:38:00Z&note=why"'`
+  (`at` defaults to now) writes the raw events, the pen samples and strokes
+  made from them, and the apps' lines to `.../remarkabit/inklog/` (newest 20).
+- Clear it all: `ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?clear=1"'`
+  (or remove the `inkrec` and `inklog` folders).
+- Turn it off: `ssh rm2 'touch /home/root/.config/remarkabit/no-inkrec'`
+  (within 10 s; remove the file to turn it on again).
 
 ## Checking it
 
