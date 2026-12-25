@@ -71,9 +71,9 @@ func readLines(t *testing.T, c *websocket.Conn, n int) []string {
 }
 
 func TestPenStreamDeliversEverySample(t *testing.T) {
-	pens = newPenHub()
+	pens := newPenHub() // its own: earlier tests' connections may still be closing
 	mux := http.NewServeMux()
-	mux.HandleFunc("/pen", servePen)
+	mux.HandleFunc("/pen", pens.serve)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c := dialPen(t, srv.URL+"/pen")
@@ -146,22 +146,25 @@ func TestPenDecoderResyncsAfterDrop(t *testing.T) {
 }
 
 func TestReaderStopIsAnnouncedAndReopenedSoon(t *testing.T) {
-	pens = newPenHub()
+	pens := newPenHub() // its own: earlier tests' connections may still be closing
 	c, _ := pens.attach()
 	old := penStateAtOpen
 	defer func() { penStateAtOpen = old }()
 	var mu sync.Mutex
 	opens := []time.Time{}
+	path := t.TempDir() + "/event1"
 	penStateAtOpen = func(*os.File, *penDecoder) {
 		mu.Lock()
 		opens = append(opens, time.Now())
+		if len(opens) == 2 {
+			os.Remove(path) // the reader never ends: no third open, it would race with restoring penStateAtOpen
+		}
 		mu.Unlock()
 	}
-	path := t.TempDir() + "/event1"
 	if err := os.WriteFile(path, nil, 0o600); err != nil { // reads EOF at once: a reader that stops
 		t.Fatal(err)
 	}
-	startInk(path, "")
+	startInk(pens, path, "")
 	var lines []string
 	for len(lines) < 4 {
 		select {

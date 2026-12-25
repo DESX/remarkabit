@@ -295,19 +295,19 @@ func (h *penHub) setDevice(up bool) {
 
 var upgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }} // loopback listener only
 
-// servePen is /pen: the pen stream.
-func servePen(w http.ResponseWriter, r *http.Request) {
+// serve is /pen: the pen stream.
+func (h *penHub) serve(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
-	c, hello := pens.attach()
-	defer pens.remove(c)
+	c, hello := h.attach()
+	defer h.remove(c)
 	go func() { // the app closing is seen as a read error
 		for {
 			if _, _, err := conn.ReadMessage(); err != nil {
-				pens.remove(c)
+				h.remove(c)
 				return
 			}
 		}
@@ -403,8 +403,8 @@ func decodeRaw(r io.Reader, dev uint8, f func(rawEvent)) error {
 }
 
 // startInk follows the pen (stream and ring) and the touchscreen (ring only:
-// touch never reaches a stroke).
-func startInk(penPath, touchPath string) {
+// touch never reaches a stroke). The samples go to pens.
+func startInk(pens *penHub, penPath, touchPath string) {
 	go inkRec.run()
 	if penPath != "" {
 		var dec *penDecoder
