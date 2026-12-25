@@ -1023,6 +1023,28 @@ def review_sheet():
                          for i, t in enumerate(texts)]}
 
 
+def live_stream(a):
+    """The review app's pen on the real PenStream.qml (stand-in QtWebSockets),
+    connected to a new agent with the digitizer open; the test plays the agent."""
+    from PySide6.QtQml import QQmlExpression, qmlContext
+    it = a.find("marginPen")
+    def ev(js):
+        ex = QQmlExpression(qmlContext(it), it, js)
+        v, _ = ex.evaluate()
+        if ex.hasError():
+            raise RuntimeError(f"{js}: {ex.error().toString()}")
+        return v
+    if ev("streamActive && !!stream && stream.live"):
+        return
+    ev("streamActive = true")
+    a.until(lambda: ev("!!stream"), 3000)
+    ev("stream.status = 1")
+    ev("stream.textMessageReceived(" + json.dumps("h 1 1404 1872\nd 1") + ")")
+    a.pump(20)
+    if not ev("stream.live"):
+        raise RuntimeError("review: the pen stream did not go live")
+
+
 def test_review(data, api):
     from PySide6.QtCore import QEvent
     import math
@@ -1073,7 +1095,7 @@ def test_review(data, api):
         touch = lambda k, what: P_(f"_contact({{pointId: {k}, x: 400, y: 900, area: {{width: 95, height: 90}}}}, '{what}')")
         for k, (x, y) in enumerate(full):
             t[0] += 1
-            P_(f"_streamSample({t[0]}, {x}, {y}, 900, 3)")
+            P_(f"_streamSample({t[0]}, {x}, {y}, 900, {11 if k == 0 else 3})")
             if palm and k % 12 == 2:
                 touch(k, "down")
                 a.P.mouse(a.v, QEvent.MouseButtonPress, *q)
@@ -1097,7 +1119,7 @@ def test_review(data, api):
     def go(i, part=0):
         a.ev(f"turnTo({where(i, part)[0]})")
         a.pump(80)
-        P_("testStream = true")
+        live_stream(a)
         return where(i, part)[1]["y"]
 
     tick = lambda y, x=120: [(x, y + 90), (x + 30, y + 130), (x + 110, y + 40)]
@@ -1298,9 +1320,9 @@ def test_review_more(data, api):
         m = a.find("marginPen")
         for k, (x, y) in enumerate(pts):
             t[0] += 1
-            a.ev(f"0") if False else None
             from PySide6.QtQml import QQmlExpression, qmlContext
-            ex = QQmlExpression(qmlContext(m), m, f"testStream = true; _streamSample({t[0]}, {x + o.x()}, {y + o.y()}, 900, 3)")
+            live_stream(a)
+            ex = QQmlExpression(qmlContext(m), m, f"_streamSample({t[0]}, {x + o.x()}, {y + o.y()}, 900, {11 if k == 0 else 3})")
             ex.evaluate()
         ex = QQmlExpression(qmlContext(m), m, f"_streamSample({t[0] + 1}, {pts[-1][0] + o.x()}, {pts[-1][1] + o.y()}, 0, 2)")
         ex.evaluate()
