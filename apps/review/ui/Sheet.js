@@ -101,6 +101,13 @@ function owner(st, blocks) {
     return best;
 }
 
+// Whether a stroke of block own (in its coordinates) lies on the line to block
+// b of the same page: not surely own's, and a real part of it beside b.
+function onLine(st, own, b) {
+    const y = b.y - own.y;
+    return share(st, 0, own.h) < SURE && share(st, y, y + b.h) >= (1 - SURE) / 2;
+}
+
 function shifted(st, dy) {
     const a = st.slice();
     for (let i = 1; i < a.length; i += 2) a[i] = Math.round((a[i] + dy) * 10) / 10;

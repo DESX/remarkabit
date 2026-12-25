@@ -115,7 +115,7 @@ class Fake(BaseHTTPRequestHandler):
             elif n == "review.read":
                 res = S["read"](b)
             elif n == "review.send":
-                res = {"ok": True, "data": {"saved": sum(d["decision"] not in ("none", "unclear") for d in b["decisions"]), "file": "x.jsonl"}}
+                res = {"ok": True, "data": {"saved": sum(d["decision"] not in ("none", "unclear") for d in b["decisions"]), "file": "x.jsonl", "older": S.get("older", False)}}
             elif n == "chat.answer":
                 res = S["answer"]
             elif n == "chat.image":
@@ -762,9 +762,9 @@ def test_review(data, api):
     want = {1: ("do", ""), 2: ("drop", ""), 3: ("note", "after the release"), 4: ("do", ""), 5: ("do", "but test it"),
             6: ("none", ""), 7: ("none", ""), 8: ("note", "after the release")}
     if straddle:
-        want[straddle] = ("unclear", "")
+        want[6] = want[7] = ("unclear", "")     # whose it is, nobody knows
     check("review: the marks are understood", got() == want, str(got()))
-    check("review: a line between two findings is unclear, not guessed", straddle in (6, 7))
+    check("review: a line between two findings is unclear for both, not guessed", straddle in (6, 7))
     check("review: looking sends nothing, and reads each mark once",
           not calls("review.send") and len(calls("review.read", n0)) == len(own()), f"{len(calls('review.read', n0))} reads")
     a.v.grabWindow().save(os.path.join(HERE, "..", "build", "review-check.png"))
@@ -930,6 +930,37 @@ def test_review_more(data, api):
     a.tap("back", 100)
     a.ev("wipe(1); wipe(2)")
 
+    # A tick high beside finding 1 and a word of its note 47/53 on the line to 2:
+    # 1 is not 'do' without its note. A tap settles it; a later stroke on the line unsettles it.
+    a.ev(f"turnTo({n1})")
+    a.pump(50)
+    low = b2["y"]
+    onto = lambda x: [(x + 2 * k, low - 47 + 100 * (k % 26) / 25) for k in range(26)]
+    pen([(x, y - 30) for x, y in tick(b1["y"])])
+    a.pump(1500)
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: a tick high beside a finding, nothing on the line, is 'do'", got().get(1) == "do" and got().get(2) == "none", str(got()))
+    a.tap("back", 100)
+    pen(onto(300))
+    a.pump(1500)
+    a.tap("main", 300)
+    owned = {int(k): sum(len(p) for p in v) for k, v in a.prop("inks").items()}
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: a word on the line makes both findings unclear, the one with a clear tick too",
+          owned == {1: 1, 2: 1} and got().get(1) == "unclear" and got().get(2) == "unclear" and got().get(3) == "none", f"{owned} {got()}")
+    a.tap("do1")
+    a.tap("none2")
+    check("review: a tap settles each", got().get(1) == "do" and got().get(2) == "none", str(got()))
+    a.tap("back", 100)
+    pen(onto(400))
+    a.pump(1500)
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: another word on the line after that: unclear again", got().get(1) == "unclear" and got().get(2) == "unclear", str(got()))
+    a.tap("back", 100)
+    a.ev("wipe(1); wipe(2)")
+
     # Marks, a send, a mark made during it; then the app restarts: the decisions sent still show.
     n3, b3 = where(3)
     a.ev(f"turnTo({n3})")
@@ -968,6 +999,40 @@ def test_review_more(data, api):
     subs = [r["sub"] for r in a.prop("listRows") if r["id"] == sh["id"]]
     check("review: a send finished from the list leaves nothing marked 'not sent'",
           not [d for d in a.prop("drafts") if d["id"] == sh["id"]] and subs and "not sent" not in subs[0], str(subs))
+
+    # Two reviews with one title, and long names: the file name tells them apart everywhere.
+    names = ["remarkabit-1224215353-second-review-of-the-review-shee.md", "remarkabit-1224199999-first-review-of-the-review-sheet.md"]
+    twins = [{**sh, "id": f"00000000000000c{k}", "name": n, "sent": {}} for k, n in enumerate(names)]
+    for w in twins:
+        S["sheets"][w["id"]] = w
+    S["reviews"] = [{"id": w["id"], "name": w["name"], "title": w["title"], "findings": 5, "time": 1766600000002, "decided": False} for w in twins]
+    a.ev("drafts = []")         # the first sheet's marks: not in this list
+    a.tap("main", 100)
+    a.until(lambda: [r["id"] for r in a.prop("listRows")] == [w["id"] for w in twins], 3000)
+    a.pump(100)
+    shown = [a.find(f"reviewName{k}") for k in range(2)]
+    check("review: the list shows each review's file name, whole", [s.property("text") for s in shown] == names
+          and not any(s.property("truncated") for s in shown), str([s.property("text") for s in shown]))
+    a.v.grabWindow().save(os.path.join(HERE, "..", "build", "review-list.png"))
+    a.tap("review1", 500)
+    head = a.find("fileName")
+    on_sheet = head.property("text"), head.property("visible"), head.property("truncated")
+    a.pump(100)
+    pen(tick(b3["y"]))
+    a.pump(1500)
+    a.v.grabWindow().save(os.path.join(HERE, "..", "build", "review-name.png"))
+    a.tap("main", 300)
+    a.until(lambda: a.prop("pending") == 0, 4000)
+    check("review: the file name is on the sheet and before Send",
+          on_sheet == (names[1], True, False) and head.property("text") == names[1] and head.property("visible"), str(on_sheet))
+    a.v.grabWindow().save(os.path.join(HERE, "..", "build", "review-name-check.png"))
+    # The PC kept it apart from newer decisions: the tablet says so.
+    S["older"] = True
+    a.ev("send()")
+    a.until(lambda: not a.prop("sending"), 4000)
+    S.pop("older")
+    check("review: decisions on an earlier version: the tablet says they are kept apart",
+          a.prop("view") == "list" and "kept apart" in a.prop("status"), a.prop("status"))
     a.close()
 
 

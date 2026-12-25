@@ -96,8 +96,8 @@ Rectangle {
         const here = {}, marked = {};
         for (const r of reviews) here[r.id] = true;
         for (const d of drafts) marked[d.id] = true;
-        const old = drafts.filter(d => !here[d.id]).map(d => ({ id: d.id, title: d.title, sub: d.findings + " findings   ·   marks not sent yet" + (reviews.length ? " (an earlier version)" : "") }));
-        return old.concat(reviews.map(r => ({ id: r.id, title: r.title,
+        const old = drafts.filter(d => !here[d.id]).map(d => ({ id: d.id, title: d.title, name: d.name || "", sub: d.findings + " findings   ·   marks not sent yet" + (reviews.length ? " (an earlier version)" : "") }));
+        return old.concat(reviews.map(r => ({ id: r.id, title: r.title, name: r.name || "",
             sub: r.findings + (r.findings === 1 ? " finding" : " findings") + "   ·   " + Qt.formatDateTime(new Date(r.time), "d MMM HH:mm") +
                  (marked[r.id] ? "   ·   marks not sent yet" : r.decided ? "   ·   decided" : "") })));
     }
@@ -235,6 +235,21 @@ Rectangle {
         }
         return false;
     }
+    // Strokes kept with the finding before or after this one that lie on the
+    // line between: they may be this one's (its note, say), so both are unclear.
+    function lineStrokes(index) {
+        const out = [];
+        for (const p of pages) {
+            const bs = p.blocks.filter(b => b.index > 0);
+            for (let i = 0; i < bs.length; i++) {
+                if (bs[i].index !== index) continue;
+                for (const o of [bs[i - 1], bs[i + 1]])
+                    for (const st of o ? (inks[o.index] || [])[o.part] || [] : [])
+                        if (Sheet.onLine(st, o, bs[i])) out.push(st);
+            }
+        }
+        return out;
+    }
     function touched() {
         for (const k in inks) return true;
         for (const k in choices) return true;
@@ -245,10 +260,12 @@ Rectangle {
     function understood(index) {
         const strokes = strokesOf(index);
         const key = strokes.length ? Sheet.key(strokes) : "";
+        const line = lineStrokes(index);
         const before = sheet.sent ? sheet.sent[index] : null;
         const r = key && reads[index] && reads[index].key === key ? reads[index] : null;
         let u;
-        if (!key) u = before ? { decision: before.decision, mark: before.mark, note: before.note, by: before.by, why: "sent before" }
+        if (!key && line.length) u = { decision: "unclear", mark: "none", note: "", by: "", why: "a stroke lies on its line" };
+        else if (!key) u = before ? { decision: before.decision, mark: before.mark, note: before.note, by: before.by, why: "sent before" }
                              : { decision: "none", mark: "none", note: "", by: "", why: "" };
         else if (!r) u = { decision: "reading", mark: "none", note: "", by: "", why: "" };
         else if (r.failed) u = { decision: "unclear", mark: "none", note: "", by: "", why: "could not be read: " + r.failed };
@@ -256,10 +273,11 @@ Rectangle {
             u = { decision: { tick: "do", cross: "drop", circle: "ask" }[r.mark] || (r.note ? "note" : "unclear"),
                   mark: r.mark, note: r.note, by: r.by, why: "" };
             if (!sure(index)) { u.decision = "unclear"; u.why = spills(index) ? "it runs on into the next finding" : "it lies between two findings"; }
+            else if (line.length) { u.decision = "unclear"; u.why = "a stroke lies on its line"; }
         }
-        u.key = key;
+        u.key = key + (line.length ? "+" + Sheet.key(line) : "");     // a choice made before that stroke does not hold
         const c = choices[index];
-        if (c && c.key === key && u.decision !== "reading") {
+        if (c && c.key === u.key && u.decision !== "reading") {
             u.decision = c.decision; u.by = "person"; u.why = "your choice";
             if (c.decision === "none") { u.mark = "none"; u.note = ""; }
         }
@@ -361,7 +379,8 @@ Rectangle {
             if (!r.ok) { status = "Not confirmed: tap Send to retry (it will not be sent twice). " + r.error; return; }
             sendRid = ""; sendKey = "";
             const lost = sent.filter(u => u.decision === "unclear").length;
-            const done = "Sent: " + r.data.saved + (r.data.saved === 1 ? " decision is" : " decisions are") + " on the PC" + (lost ? ", " + lost + " unclear." : ".");
+            const done = "Sent: " + r.data.saved + (r.data.saved === 1 ? " decision is" : " decisions are") + " on the PC" + (lost ? ", " + lost + " unclear." : ".") +
+                         (r.data.older ? " They are on an earlier version, kept apart from the newer decisions." : "");
             if (!sheet || sheet.id !== id) {
                 // Left for the list meanwhile: if nothing changed since, nothing is left unsent.
                 const d = storeGet("draft_" + id);
@@ -448,12 +467,23 @@ Rectangle {
     }
 
     // ---- the top bar -------------------------------------------------------------
+    Text {      // which file this is about: titles can be the same
+        objectName: "fileName"
+        visible: root.view !== "list"
+        x: 40; y: 122
+        width: 1036
+        textFormat: Text.PlainText
+        elide: Text.ElideMiddle
+        font.pixelSize: 26
+        color: "#404040"
+        text: root.sheet ? root.sheet.name || "" : ""
+    }
     Row {
         x: 40; y: 30
         spacing: 22
         Text {
             width: 1540 - 200 - 22 - (backButton.visible ? 260 + 22 : 0)
-            height: 110
+            height: root.view === "list" ? 110 : 92
             verticalAlignment: Text.AlignVCenter
             textFormat: Text.PlainText
             elide: Text.ElideRight
@@ -504,11 +534,21 @@ Rectangle {
                     font.pixelSize: 38; font.bold: true
                     text: entry.modelData.title
                 }
+                // The file name tells two reviews with the same title apart.
                 Text {
-                    x: 30; y: 80; width: parent.width - 60
-                    textFormat: Text.PlainText; elide: Text.ElideRight
+                    id: entryName
+                    objectName: "reviewName" + entry.index
+                    x: 30; y: 80; width: Math.min(implicitWidth, parent.width - 60 - entrySub.implicitWidth)
+                    textFormat: Text.PlainText; elide: Text.ElideMiddle
+                    font.pixelSize: 30
+                    text: entry.modelData.name
+                }
+                Text {
+                    id: entrySub
+                    x: 30 + entryName.width; y: 80
+                    textFormat: Text.PlainText
                     font.pixelSize: 30; color: "#404040"
-                    text: entry.modelData.sub
+                    text: (entry.modelData.name ? "   ·   " : "") + entry.modelData.sub
                 }
                 TapArea { anchors.fill: parent; debug: root.debug; onTapped: root.open(entry.modelData.id) }
             }

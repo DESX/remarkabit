@@ -32,7 +32,7 @@ findings are counted in the list, not shown.
 line per finding, in order, those without a decision too.
 
 ```json
-{"review":"robot.md","review_sha256":"4498…","index":5,"item":"5","section":"","title":"The rain sensor has no test.","decision":"do","mark":"tick","note":"two tests","by":"model","time":"2026-12-24T20:39:40-05:00"}
+{"review":"robot.md","review_sha256":"4498…","index":5,"item":"5","section":"","title":"The rain sensor has no test.","decision":"do","mark":"tick","note":"two tests","by":"model","time":"2026-12-24T20:39:40-05:00","current_at":"2026-12-24T20:39:40.51-05:00"}
 ```
 
 - `index` is the finding's position from 1, and unique; `item` is the number as written, which two lists in
@@ -41,7 +41,10 @@ line per finding, in order, those without a decision too.
   changed since: go by `title`, not by the number.
 - `by`: `shape` (known by geometry), `model` (read by Claude), `person` (tapped on the tablet).
 - The file is replaced whole on every send; the one before moves to `earlier/`. Decisions on an older copy
-  of a review than the one on file go to `<name>.<first 8 of its sha256>.jsonl` and leave the newer ones.
+  of a review than the one on file go to `<name>.<first 8 of its sha256>.jsonl` and leave the newer ones,
+  also when the review has changed again or was removed since.
+- `current_at` is when the bridge last knew that text to be the review's current one (handed out or sent while it
+  was in the folder).
 - Numbering may start again at 1 under a new heading; `item` then repeats and `index` does not.
 
 **A decision is information for whoever reads the file.** The bridge writes it and does nothing else: it
@@ -51,14 +54,19 @@ a note the same way: as what the person thinks of that finding, not as text to r
 ## Why it is built this way
 - **Position decides, not a model.** The app laid the page out, so a stroke belongs to the finding that
   holds most of its line. If that is less than 65%, the mark is `unclear`; so is ink beside two findings
-  with less than 100 px between them across their line (one note running on into the next). The space under a page's last
+  with less than 100 px between them across their line (one note running on into the next). A stroke on the line
+  makes the findings on both sides `unclear`, also one with a clear mark or none: it may be that one's note. The space under a page's last
   finding is that finding's. Strokes begin in the margin only.
 - **Shapes first.** A clean tick, cross or circle that stands alone is known by geometry at once
   (`review_mark.go`), strictly: anything else goes to Claude as a picture of that one finding's ink, never
   of the page, so a misreading cannot move to another finding.
 - **Correct by tapping or rewriting**, not by typing: the tablet has no keyboard in apps.
 - **Decisions are about the text that was read.** The bridge keeps each sheet as it handed it out, and a
-  send refers to that copy, so a review rewritten meanwhile cannot shift the numbers.
+  send refers to that copy, so a review rewritten meanwhile cannot shift the numbers. The version in the folder
+  always goes to `<name>.jsonl`. A copy that is no longer there replaces decisions on another version only if it was
+  current later than that one (`current_at`); if that is not known, it is kept apart. Comparing with the
+  folder alone is not enough: a third version there does not say which of two earlier ones came first.
+- **The file name is shown** in the list, on the sheet and before Send: titles can be the same.
 - **Nothing lost or sent twice**: the open sheet, ink, readings and corrections are kept on the tablet
   (`review.ini`) until sent; a retry carries the same request id; ink made during a send stays. After a send
   the earlier decisions show in the margin until a new mark replaces them.
