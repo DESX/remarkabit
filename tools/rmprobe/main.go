@@ -64,6 +64,10 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "watch" {
+		watchMain(os.Args[2:])
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "touch" {
 		touchMain(os.Args[2:])
 		return
