@@ -489,6 +489,16 @@ def test_chat(data, api):
     a.until(lambda: a.find("questionCard") is not None, 4000)
     card = a.find("questionCard")
     tv = a.find("questionText")
+    # The page count follows the text's layout: read it once the text is laid
+    # out and the count has held for a few frames (it was read too early before).
+    def settled():
+        if not tv:
+            return False
+        b = tv.childItems()[0]
+        now = (tv.property("pages"), b.property("lineCount"), card.property("height"))
+        settled.hist = (getattr(settled, "hist", []) + [now])[-4:]
+        return now[1] >= 32 and len(settled.hist) == 4 and len(set(settled.hist)) == 1
+    a.until(settled, 3000)
     pages = tv.property("pages") if tv else 0
     body = [c for c in tv.childItems()][0] if tv else None
     full = body.property("text") == q["text"] if body else False

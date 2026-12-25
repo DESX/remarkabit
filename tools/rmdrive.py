@@ -619,8 +619,11 @@ def gaps_in(img, pts):
 
 def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260)):
     """Write 'hello' in pen chat's pad, with an optional resting palm
-    palm=(x, y, contacts, start_s, hold_s) and finger taps [(at_s, x, y)].
-    Checks: no gaps in the word, no ink left at the palm or the taps."""
+    palm=(x, y, contacts, start_s, hold_s[, flicker_period_ms]) and finger taps
+    [(at_s, x, y)]. With a flicker period the palm's contacts keep lifting and
+    landing again (rmprobe touch flicker), as a real resting hand does.
+    Checks: no gaps in the word, the word is one stroke (nothing cut it), no ink
+    left at the palm or the taps."""
     pen([(251, 1785), (252, 1785)])            # Clear, tapped with the pen
     time.sleep(1.8)
     word = cursive_hello(*word_at)
@@ -628,8 +631,11 @@ def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260))
     env = f"RMPROBE_STEP={step} " if step else ""
     jobs = [f"(sleep 0.5; {env}{PROBE} screen " + " ".join(f"{x:.1f} {y:.1f}" for x, y in word) + ") &"]
     if palm:
-        px, py, n, start, hold = palm
-        jobs.append(f"(sleep {start}; {PROBE} touch palm {px:.0f} {py:.0f} {int(hold * 1000)} {n}) &")
+        px, py, n, start, hold = palm[:5]
+        if len(palm) > 5:
+            jobs.append(f"(sleep {start}; {PROBE} touch flicker {px:.0f} {py:.0f} {int(hold * 1000)} {n} {palm[5]}) &")
+        else:
+            jobs.append(f"(sleep {start}; {PROBE} touch palm {px:.0f} {py:.0f} {int(hold * 1000)} {n}) &")
     for at, x, y in taps:
         jobs.append(f"(sleep {at}; {PROBE} touch tap {x:.0f} {y:.0f}) &")
     before = grab()
@@ -640,6 +646,11 @@ def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260))
     inked, gaps = gaps_in(after, pts)
     rep.check(f"{name}: no gaps in the word", not gaps,
               f"{inked}/{len(pts)} points inked, {len(gaps)} gaps" + (f", longest {max(gaps) * 3} px" if gaps else ""))
+    log = journal(t0)
+    downs = sum("pen down" in l for l in log)
+    ups = sum("pen up" in l for l in log)
+    rep.check(f"{name}: the word is one stroke", downs == 1 and ups == 1,
+              f"{downs} pen downs, {ups} pen ups")
     spots = []
     if palm:
         px, py, n = palm[0], palm[1], palm[2]
@@ -652,7 +663,7 @@ def palm_scenario(rep, name, palm=None, taps=(), step=None, word_at=(220, 1260))
         stray = sum(dark(after, *q, r=0) and not dark(before, *q, r=0) for q in spots)
         rep.check(f"{name}: no palm or finger ink left", stray == 0, f"{stray} new dark samples")
     why = [re.sub(r"\x1b\[[0-9;]*m", "", l).split("[remarkabit] ", 1)[-1].split(" (qrc")[0]
-           for l in journal(t0) if "pen up" in l or "pen retract" in l or "tap src" in l or "touch " in l]
+           for l in log if "pen up" in l or "pen retract" in l or "tap src" in l or "touch " in l]
     for w in why:
         print("      " + w)
     after.save(os.path.join(REPO, "build", f"palm-{re.sub('[^a-z]+', '-', name.lower())}.png"))
@@ -711,6 +722,12 @@ def palm_suite():
         palm_scenario(rep, "finger taps while writing (pad and Clear)",
                       taps=[(0.9, 1150, 1500), (1.5, 251, 1785), (2.0, 1000, 1150)])
         palm_scenario(rep, "fast writing, palm resting", palm=(*beside, 3, 0, 3.0), step=300)
+        # A real resting hand flickers: contacts lift and land again, and the
+        # hand's edge blinks (the user's try on 25 Dec cut strokes this way).
+        palm_scenario(rep, "flickering palm resting (2 contacts)", palm=(*beside, 2, 0, 4.5, 150))
+        palm_scenario(rep, "fast flickering palm (3 contacts)", palm=(*beside, 3, 0, 4.5, 60))
+        palm_scenario(rep, "flickering palm landing mid-word", palm=(*beside, 3, 1.3, 3.0, 100))
+        palm_scenario(rep, "flickering palm right under the word", palm=(right - 200, 1330, 3, 0, 4.5, 80))
         ghost_scenario(rep)
         latency(rep, "no palm")
         latency(rep, "palm resting", palm=(900, 1450))

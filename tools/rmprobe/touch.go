@@ -97,6 +97,96 @@ func touchMain(args []string) {
 		}
 		syn(f)
 		trackingID += int32(n)
+	case "flicker": // flicker X Y MS [N] [PERIOD_MS]: a resting palm that flickers
+		// N contacts (default 2) held near X,Y for MS ms, wobbling; every
+		// PERIOD_MS (default 150) one of them lifts for 20 to 60 ms and lands
+		// again with a new tracking id, and now and then a short extra contact
+		// blinks beside them (the edge of the hand).
+		x0, y0, ms := num(1), num(2), num(3)
+		n, period := 2, 150.0
+		if len(args) > 4 {
+			n = int(num(4))
+		}
+		if len(args) > 5 {
+			period = num(5)
+		}
+		offs := [][2]float64{{0, 0}, {70, 25}, {130, 70}, {40, 110}, {160, 140}}
+		if n > len(offs) {
+			n = len(offs)
+		}
+		ids := make([]int32, n)
+		place := func(c int, k int) {
+			emit(f, evAbs, absMtSlot, int32(c))
+			tx, ty := m(x0+offs[c][0]+float64((k+c)%5)*4, y0+offs[c][1]+float64((k+2*c)%3)*4)
+			emit(f, evAbs, absMtPosX, tx)
+			emit(f, evAbs, absMtPosY, ty)
+		}
+		land := func(c int, k int) {
+			trackingID++
+			ids[c] = trackingID
+			emit(f, evAbs, absMtSlot, int32(c))
+			emit(f, evAbs, absMtTrackingID, ids[c])
+			place(c, k)
+			emit(f, evAbs, absMtPressure, 80)
+			emit(f, evAbs, absMtTouchMajor, 20)
+		}
+		lift := func(slot int) {
+			emit(f, evAbs, absMtSlot, int32(slot))
+			emit(f, evAbs, absMtTrackingID, -1)
+		}
+		for c := 0; c < n; c++ {
+			land(c, 0)
+		}
+		syn(f)
+		start := time.Now()
+		end := start.Add(time.Duration(ms) * time.Millisecond)
+		next := start.Add(time.Duration(period) * time.Millisecond)
+		off, offUntil := -1, time.Time{}
+		edge, edgeUntil := false, time.Time{}
+		for k := 1; time.Now().Before(end); k++ {
+			time.Sleep(20 * time.Millisecond)
+			now := time.Now()
+			if off >= 0 && now.After(offUntil) {
+				land(off, k)
+				off = -1
+			}
+			if off < 0 && now.After(next) {
+				off = k % n
+				lift(off)
+				offUntil = now.Add(time.Duration(20+(k*7)%41) * time.Millisecond)
+				next = now.Add(time.Duration(period) * time.Millisecond)
+				if k%3 == 0 && !edge { // a blink beside the palm
+					trackingID++
+					emit(f, evAbs, absMtSlot, 7)
+					emit(f, evAbs, absMtTrackingID, trackingID)
+					tx, ty := m(x0-60, y0+40)
+					emit(f, evAbs, absMtPosX, tx)
+					emit(f, evAbs, absMtPosY, ty)
+					emit(f, evAbs, absMtPressure, 40)
+					emit(f, evAbs, absMtTouchMajor, 6)
+					edge, edgeUntil = true, now.Add(40*time.Millisecond)
+				}
+			}
+			if edge && now.After(edgeUntil) {
+				lift(7)
+				edge = false
+			}
+			for c := 0; c < n; c++ {
+				if c != off {
+					place(c, k)
+				}
+			}
+			syn(f)
+		}
+		for c := 0; c < n; c++ {
+			if c != off {
+				lift(c)
+			}
+		}
+		if edge {
+			lift(7)
+		}
+		syn(f)
 	case "swipe":
 		x0, y0, x1, y1 := num(1), num(2), num(3), num(4)
 		down(x0, y0)

@@ -107,9 +107,14 @@ for the same time to `/home/root/.local/state/remarkabit/inklog/`.
 `tools/py tools/rmdrive.py palm-test` with pen chat open on the tablet writes
 a joined-up "hello" with injected pen and touch events and checks every 3 px
 of it in the screen buffer: palm resting (1 and 3 contacts), palm landing
-mid-word, palm before the pen, finger taps while writing, fast writing, plus
+mid-word, palm before the pen, finger taps while writing, fast writing, a
+flickering palm (contacts that keep lifting and landing again, and a blinking
+hand edge: `rmprobe touch flicker`; resting, fast, landing mid-word, right
+under the word), plus
 pen hovering over a palm ghost and then writing through it, plus pen latency
 (sample in to pixel in the app's buffer) with and without a palm.
+Each scenario also checks that the word is one stroke (one pen down, one pen
+up): a cut that loses no samples leaves no gap but still breaks the rule.
 Injected events are not the real hardware; a real hand can differ.
 
 Last run (25 Dec 2026, digitizer stream): all pass, 0 gaps, 0 palm ink, every
