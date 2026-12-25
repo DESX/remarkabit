@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"remarkabit/link/internal/tabs"
 	"sort"
 	"strconv"
 	"strings"
@@ -377,6 +378,7 @@ func main() {
 	pub.HandleFunc("/ws", b.handleWS)
 	pub.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	srv := &http.Server{Addr: *listen, Handler: pub, ReadHeaderTimeout: 10 * time.Second}
+	tabs.KeepFailedScreen(filepath.Join(cfg, "send-failed.screen"))
 	log.Printf("rmlink-bridge on %s, control %s, %d key(s)", *listen, *sock, len(b.keysSnapshot()))
 	log.Fatal(srv.ListenAndServe())
 }
