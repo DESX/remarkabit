@@ -41,6 +41,7 @@ S = {
     "applied": {},       # call:rid -> times applied
     "reply": None,       # chat.reply answer (dict) or a function(body) -> dict
     "answer": {"ok": True, "data": {}},
+    "tab": None,         # why the tab takes no message now (a notSent code), None if it does
     "tabs": [{"target": "@1", "name": "w", "cwd": "/home/x/w", "claude": True}],
 }
 lock = threading.Lock()
@@ -102,6 +103,9 @@ class Fake(BaseHTTPRequestHandler):
                 res = {"ok": True, "data": doc()}
             elif n == "diagram.undo":
                 res = {"ok": False, "error": "nothing to undo"}
+            elif n == "chat.send" and S["tab"]:         # refused, not remembered for its rid
+                t = b.get("text") or "please read this"
+                return {"ok": True, "data": {"notSent": S["tab"], "error": "tabs: " + S["tab"], "tab": "w", "text": t, "shown": t}}
             elif n in ("chat.send", "diagram.ask"):
                 res = {"ok": True, "data": {"text": "typed", "shown": "typed", "since": 7}}
             elif n == "chat.reply":
@@ -801,7 +805,174 @@ def test_chat(data, api):
     b.until(lambda: b.prop("replyText") == "answer after reopening", 6000)
     check("chat: reopened, it waits for the pending reply and shows it",
           b.prop("replyText") == "answer after reopening" and not b.stored("pending"), b.prop("status"))
-    b.close()
+    test_not_sent(b, data, api, px, py)
+
+
+def test_not_sent(a, data, api, px, py):
+    """A send that did not work: said in plain words, the ink kept, nothing typed twice."""
+    ink = a.r.findChild(object, "ink")
+    title = lambda: (a.prop("notice") or {}).get("title", "")
+    n_ink = lambda: ink.property("strokeCount")
+    typed = lambda rid: S["applied"].get("chat.send:" + rid, 0)
+    write = lambda y=100: a.stroke((px + 100, py + y), (px + 400, py + y + 50))
+    S["reply"] = {"ok": True, "data": {"state": "working", "text": ""}}
+    a.ev("heldEveryMs = 300")
+    a.pump(1200)            # finger taps work a second after the pen
+    a.tap("clearButton")
+    shot = os.environ.get("RV_SHOTS")
+    def snap(name):
+        a.pump(600)         # after InkLayer's clean refresh
+        if shot:
+            a.v.grabWindow().save(os.path.join(shot, name + ".png"))
+
+    # No tab chosen, nothing written.
+    a.ev('target = ""; targetName = ""')
+    write()
+    a.tap("sendButton")
+    check("chat: Send without a tab says to choose one", "no tab is chosen" in title() and a.find("notice_tab") is not None, title())
+    a.tap("notice_ok")
+    a.ev('target = "@1"; targetName = "w"')
+
+    # The tap shows at once, before the PC answers.
+    S["tab"], S["delay"]["chat.send"] = "draft", 1.0
+    n0 = len(S["log"])
+    a.tap("sendButton", 60)
+    check("chat: the tap on Send shows at once", a.find("noticeCard") is not None and title() == "Sending to w…" and a.prop("busy"), title())
+    snap("sending")
+    a.until(lambda: not a.prop("busy"), 4000)
+    S["delay"].pop("chat.send")
+
+    # Unsent text in the tab: said so, ink kept, nothing retried by itself.
+    a.pump(1000)
+    check("chat: a tab with unsent text says so, and the ink stays",
+          title() == "Not sent: w already has unsent text in it" and n_ink() == 1 and len(calls("chat.send", n0)) == 1, title())
+    head, card, box = a.find("noticeTitle"), a.find("noticeCard"), a.find("sendButton")
+    check("chat: the card is big and does not cover the pad", head.property("font").pixelSize() >= 44
+          and card.y() + card.height() < py and card.width() > 1400, f"bottom {card.y() + card.height()} pad {py}")
+    snap("draft")
+    rid = calls("chat.send", n0)[0]["rid"]
+
+    # "Send it when free": waits, then sends once, without reading it again.
+    a.tap("notice_wait", 1500)
+    tries = calls("chat.send", n0)[1:]
+    check("chat: it waits for the unsent text to go", title() == "Waiting: w has unsent text in it" and n_ink() == 1
+          and len(tries) >= 2 and all(t["rid"] == rid and t["text"] == "please read this" and "strokes" not in t for t in tries), title())
+    write(300)              # written while it waits
+    S["tab"] = None
+    a.until(lambda: not a.prop("held"), 4000)
+    a.pump(1000)
+    check("chat: once the tab is free it is sent, once, and only its ink goes",
+          typed(rid) == 1 and n_ink() == 1 and not a.prop("notice") and a.prop("waiting") and not a.stored("held"), a.prop("status"))
+
+    # A busy agent: waits by itself, with a Cancel that works.
+    S["tab"] = "busy"
+    n0 = len(S["log"])
+    a.tap("sendButton", 1200)
+    rid = calls("chat.send", n0)[0]["rid"]
+    check("chat: a busy agent: shown as waiting, with Cancel", title() == "Waiting: w is busy"
+          and a.find("notice_cancel") is not None and n_ink() == 1, title())
+    snap("waiting")
+    a.tap("notice_cancel", 600)
+    n1 = len(S["log"])
+    S["tab"] = None
+    a.pump(1200)
+    check("chat: Cancel: nothing is sent, the ink stays", not a.prop("held") and not calls("chat.send", n1) and typed(rid) == 0
+          and n_ink() == 1 and not a.prop("notice"), a.prop("status"))
+
+    # Clear takes the waiting message back too.
+    a.tap("sendButton", 500)
+    S["tab"] = "busy"
+    write()
+    a.pump(1200)
+    a.tap("sendButton", 500)
+    was = title()
+    a.tap("clearButton", 600)
+    check("chat: Clear while waiting: the message is not sent either", was == "Waiting: w is busy" and not a.prop("held")
+          and n_ink() == 0 and not a.prop("notice"), was)
+    write()
+    a.pump(1200)
+
+    # Cancel while a try is under way that gets through: say so.
+    S["tab"] = "busy"
+    a.tap("sendButton", 500)
+    S["tab"], S["delay"]["chat.send"] = None, 1.0
+    a.until(lambda: a.prop("heldTrying") and a.ev("Date.now() - heldTrying") < 300, 3000)
+    a.pump(100)
+    a.ev("cancelHeld()")
+    a.until(lambda: not a.prop("held"), 5000)
+    S["delay"].pop("chat.send")
+    check("chat: Cancel too late says it was sent", a.prop("status").startswith("Too late to cancel") and n_ink() == 0, a.prop("status"))
+
+    # The answer to a waiting message's try is lost: retried with its id, typed once.
+    write()
+    S["tab"] = "busy"
+    n0 = len(S["log"])
+    a.pump(1200)
+    a.tap("sendButton", 500)
+    rid = calls("chat.send", n0)[0]["rid"]
+    S["tab"], S["mode"]["chat.send"] = None, "drop"
+    a.until(lambda: title() == "Waiting: can't reach the PC", 3000)
+    lost = title()
+    S["mode"].pop("chat.send")
+    a.until(lambda: not a.prop("held"), 5000)
+    check("chat: a lost answer while waiting: tried again, typed once", lost and typed(rid) == 1 and n_ink() == 0, lost)
+
+    # Unanswered for longer than the PC remembers the id: stop, never risk twice.
+    write()
+    S["tab"] = "busy"
+    a.pump(1200)
+    a.tap("sendButton", 500)
+    S["mode"]["chat.send"] = "drop"
+    a.ev("maxUnsureMs = 500")
+    a.until(lambda: not a.prop("held"), 6000)
+    S["mode"].pop("chat.send")
+    n0 = len(S["log"])
+    a.pump(1000)
+    check("chat: unanswered too long: stops and says to look", title().startswith("Not confirmed: it may have been sent")
+          and not calls("chat.send", n0) and n_ink() == 1, title())
+    a.ev("maxUnsureMs = 25 * 60 * 1000; act('ok')")
+
+    # The end of the reply before is not lost when the waiting message goes out first.
+    S["tab"] = None
+    S["reply"] = lambda b: {"ok": True, "data": {"state": "done", "text": "end of the first"} if b["wait"] == 0
+                            else {"state": "working", "text": ""}}
+    a.ev("ink.clear(); replyText = ''")
+    for y in (100, 300):
+        write(y)
+        a.ev("send()")
+        a.until(lambda: not a.prop("busy"), 3000)
+    a.until(lambda: a.prop("replyText") == "end of the first", 3000)
+    check("chat: the reply before is fetched to its end", a.prop("replyText") == "end of the first")
+    S["reply"] = {"ok": True, "data": {"state": "working", "text": ""}}
+
+    # An older bridge's error text is put in the same words.
+    says = lambda e: a.ev("sendCode({ok: false, error: " + json.dumps(e) + "})")
+    src = open(os.path.join(HERE, "..", "link", "internal", "tabs", "tabs.go")).read()
+    import re
+    errs = dict(re.findall(r'(Err\w+) = errors\.New\("([^"]+)"\)', src))
+    got = {k: says(v) for k, v in errs.items()}
+    check("chat: every refusal of tabs.go has plain words", got == {"ErrNotClaude": "gone", "ErrPrompt": "prompt", "ErrDraft": "draft",
+          "ErrBusy": "busy", "ErrCommand": "command", "ErrChanged": "changed", "ErrNotReady": "notready"}, str(got))
+
+    # Closed while a message waits; reopened: it still waits, then goes, once.
+    write()
+    S["tab"] = "busy"
+    n0 = len(S["log"])
+    a.pump(1200)
+    a.tap("sendButton", 500)
+    rid = calls("chat.send", n0)[0]["rid"]
+    write(300)
+    a.close()
+    S["tab"] = "draft"
+    a = App("chat", data, api)
+    a.ev("heldEveryMs = 300")
+    ink = a.r.findChild(object, "ink")
+    a.until(lambda: title() == "Waiting: w has unsent text in it", 5000)
+    check("chat: reopened, the message still waits, with its ink", bool(a.prop("held")) and n_ink() == 2, title())
+    S["tab"] = None
+    a.until(lambda: not a.prop("held"), 5000)
+    check("chat: reopened, it is sent once, later ink stays", typed(rid) == 1 and n_ink() == 1, a.prop("status"))
+    a.close()
 
 
 # ---- maze -----------------------------------------------------------------------------------

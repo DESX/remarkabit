@@ -28,6 +28,10 @@ Talk to a Claude Code session on the PC by handwriting.
 1. Tap **Choose a tab** and pick one of the PC's Claude Code tabs (it is remembered next time).
 2. Write in the lined pad and tap **Send**. The PC reads the handwriting and types it into that tab;
    "You: ..." at the top shows what it read. **Clear** wipes the pad.
+   A card above the pad says at once that Send was tapped, and if the message was not sent, why and what
+   to do; your writing stays. If the agent is busy the message waits and is sent when it is done
+   (**Cancel** takes it back). If the tab has unsent text in it, that text is left alone: **Wait and
+   send** sends yours once it is gone. Keep pen chat open while a message waits.
 3. The reply replaces the top block when it arrives; long replies have page buttons (◀ ▶). Pictures
    the agent makes (an SVG or PNG it writes or names) open full screen; **Back** returns to the text.
 4. If the agent stops to ask permission, the question and its choices appear; tap one.
@@ -94,6 +98,7 @@ points plus mouse moves that look like the pen's; use `lib/ink` (PenInput, InkLa
 in `lib/ink/README.md`), which tells them apart. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
 
 Before deploying, `make preview APP=<app>` renders the app headless and fails on QML warnings;
+`tools/py tools/rvapps.py` runs the apps against a PC that fails, refuses or loses answers;
 `cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
 palm-test` checks pen and palm on the tablet (pen chat open); `python3 tools/soak.py 30` runs pen chat
 and Diagram for 30 minutes against a local bridge (memory, polling cost; writes `build/soak.json`).
@@ -136,7 +141,14 @@ written to. Handwriting images are kept in `~/.cache/remarkabit/chat/`.
 - **Typing into a tab** fails closed: only a pane verified to run Claude Code (its session file's
   process, started when the file says, inside that pane), idle at an empty prompt with no menu; not
   text starting with `/`, `!` or `#`; Enter only if the screen, read again, shows exactly the text.
-  A busy agent is refused ("send when it is done").
+  A busy agent is refused.
+- **A send that was refused** comes back with a reason code (`notSent`: busy, draft, prompt, notready,
+  changed, command, gone, unread; `sendCode` in `chat.go`), which the app puts in plain words, and with
+  the text that was read, so a retry does not read the handwriting again. A waiting message is tried
+  every 3 s by the app, not by the PC: nothing is typed once nobody could cancel it, and a message that
+  waits while the tablet sleeps goes out when it wakes. It carries the tab's name (tmux reuses window
+  ids), and gives up with "Not confirmed" if a try stayed unanswered for 25 minutes, because the bridge
+  remembers request ids for 30. It survives closing the app, for 12 hours.
 - **Nothing lost or sent twice**: every send carries a request id, so tapping Send again after "Not
   confirmed" never types it twice; strokes written while a send is read stay; the pad and a pending
   reply are kept on the tablet and resume when the app is opened again. Polling retries with

@@ -16,7 +16,10 @@ Rectangle {
     color: "white"
 
     signal close
-    function unloading() { saveDraft(); gen++; }
+    function unloading() {
+        if (heldTrying && held && !held.unsure) held.unsure = heldTrying;
+        saveDraft(); gen++; closed = true;
+    }
 
     property bool debug: true
     property string api: "http://127.0.0.1:8896/"   // the link agent (tests point it elsewhere)
@@ -46,6 +49,23 @@ Rectangle {
     // retry after a lost answer is never typed twice (the bridge remembers it).
     property string sendRid: ""
     property string sendKey: ""
+    property bool closed: false
+    // The last pad the PC read ({key, text, shown}): sending the same writing
+    // again does not read it again.
+    property var read: null
+    // What became of the last Send, as a card above the pad: {kind: "sending" |
+    // "waiting" | "failed", title, detail, buttons: [[action, label]]}.
+    property var notice: null
+    // A message waiting for its tab to be free: {target, name, text, shown, rid,
+    // ids (its strokes, which stay on the pad), at, code (what it waits for),
+    // unsure (when a try went unanswered), failures, cancelled}. This app tries
+    // it, not the PC: nothing is typed once nobody could cancel it.
+    property var held: null
+    property real heldTrying: 0         // when the try under way started, 0 for none
+    property int heldEveryMs: 3000
+    // The PC remembers a request id for 30 minutes; after an unanswered try, a
+    // later one could be typed twice, so waiting stops before that.
+    property int maxUnsureMs: 25 * 60 * 1000
 
     function call(name, body, done) {
         const x = new XMLHttpRequest();
@@ -78,6 +98,11 @@ Rectangle {
         draftTimer.stop();
         const st = ink.strokes();
         storeSet("draft", st.length ? { strokes: st, mode: drawMode, rid: sendRid, key: sendKey } : null);
+        const h = held;
+        if (!h) { storeSet("held", null); return; }
+        const now = ink.strokeIds();
+        storeSet("held", { target: h.target, name: h.name, text: h.text, shown: h.shown, rid: h.rid, at: h.at, code: h.code,
+                           unsure: h.unsure, n: h.ids.filter(id => now.indexOf(id) >= 0).length });
     }
     Timer { id: draftTimer; interval: 1500; onTriggered: root.saveDraft() }   // after palm rejection has had its say
     function restore() {
@@ -94,6 +119,16 @@ Rectangle {
             status = "Waiting for the reply from " + targetName + "…";
             poll(++gen, p.target, p.sent, p.since, "", p.rid || "");
         } else if (p) storeSet("pending", null);
+        const h = storeGet("held");
+        if (h && h.target && h.text && Date.now() - (h.at || 0) < 12 * 3600 * 1000) {
+            const all = ink.strokeIds();
+            h.ids = all.slice(0, h.n || 0);     // strokes written later come after them
+            if (h.ids.length === all.length) read = { key: padKey(), text: h.text, shown: h.shown };
+            hold(h);
+        } else if (h) {
+            storeSet("held", null);
+            fail("old", h.name || "the tab", {});
+        }
     }
 
     function loadTabs() {
@@ -121,44 +156,213 @@ Rectangle {
         targetName = t.name;
         picker.visible = false;
         if (store.item) { store.item.set("target", t.target); store.item.set("name", t.name); }
-        if (!busy && !waiting) status = "Write below, then tap Send.";
+        if (notice && notice.kind === "failed") {
+            notice = null;
+            status = "Tap Send to send it to " + targetName + ".";
+        } else if (!busy && !waiting) status = "Write below, then tap Send.";
     }
 
-    function send() {
-        if (!target || busy || !ink.strokeCount && !ink.hasStroke) return;
+    function padKey() { return JSON.stringify([drawMode, ink.strokes()]); }
+
+    // orWait: if the tab cannot take it now, wait for it whatever the reason.
+    // Without it, only a busy agent is waited for.
+    function send(orWait) {
+        if (busy) return;
+        if (held) { status = "Already waiting to send to " + held.name + ". Cancel it to change it."; return; }
+        if (!ink.strokeCount && !ink.hasStroke) { status = "Nothing to send yet: write below first."; return; }
+        if (!target) {
+            notice = { kind: "failed", title: "Not sent: no tab is chosen",
+                       detail: "Choose which agent gets it, then tap Send again. Your writing stays here.",
+                       buttons: [["tab", "Choose a tab"], ["ok", "OK"]] };
+            return;
+        }
         const strokes = ink.strokes(), ids = ink.strokeIds();   // only these are cleared when it is sent
-        const draw = drawMode, tgt = target, name = targetName;
-        const req = { target: tgt, strokes: strokes };
+        const draw = drawMode, tgt = target, name = targetName, pk = padKey();
+        let req = { target: tgt, strokes: strokes };
         if (draw) { req.mode = "draw"; req.size = [pad.width, pad.height]; }
         const key = JSON.stringify(req);
         if (key !== sendKey || !sendRid) { sendKey = key; sendRid = newRid(); }
         const rid = sendRid;
+        const known = read && read.key === pk ? read : null;
+        if (known) req = { target: tgt, text: known.text };
         req.rid = rid;
-        const myGen = ++gen;
+        req.refusals = true;
         busy = true;
-        waiting = false; stalled = false; reconnecting = false;
-        status = draw ? "Sending your drawing…" : "Reading your writing…";
+        status = known ? "Sending…" : draw ? "Sending your drawing…" : "Reading your writing…";
+        notice = { kind: "sending", title: "Sending to " + name + "…",
+                   detail: known || draw ? "" : "The PC is reading your writing. This takes a few seconds.", buttons: [] };
         if (debug) console.log("[remarkabit] chat send " + strokes.length + " strokes to " + tgt + " rid " + rid);
         call("chat.send", req, function (r) {
-            if (myGen !== gen) return;
+            if (closed) return;
             busy = false;
-            if (!r.ok) {
-                status = "Not confirmed: tap Send to retry (it will not be sent twice). " + r.error;
-                saveDraft();
+            const code = sendCode(r), d = r.data || {};
+            if (r.ok && !code) {
+                sent({ target: tgt, name: name, rid: rid, ids: ids, text: d.text, since: d.since,
+                       shown: known ? known.shown : d.shown || d.text });
                 return;
             }
-            ink.removeStrokes(ids);     // what was written meanwhile stays
-            if (sendRid === rid) { sendRid = ""; sendKey = ""; }
+            if (d.text) read = { key: pk, text: d.text, shown: known ? known.shown : d.shown || d.text };
+            if (d.text && (code === "busy" || orWait === true && canWait(code))) {
+                hold({ target: tgt, name: d.tab || name, text: d.text, shown: read.shown, rid: rid, ids: ids,
+                       at: Date.now(), code: code });
+            } else fail(code, name, r);
             saveDraft();
-            youWrote = r.data.shown || r.data.text;
-            picGen++; pictures = []; pictureData = ({});
-            viewing = -1;
-            status = name + " is working…";
-            question = null;
-            storeSet("pending", { target: tgt, name: name, sent: r.data.text, since: r.data.since, rid: rid,
-                                  shown: youWrote, at: Date.now() });
-            poll(myGen, tgt, r.data.text, r.data.since, "", rid);
         });
+    }
+
+    // m was typed into its tab: clear its strokes and follow the reply.
+    function sent(m) {
+        const before = waiting && follow && follow.target === m.target ? follow : null;
+        ink.removeStrokes(m.ids);       // what was written meanwhile stays
+        if (sendRid === m.rid) { sendRid = ""; sendKey = ""; }
+        read = null;
+        held = null;
+        notice = null;
+        saveDraft();
+        youWrote = m.shown;
+        picGen++; pictures = []; pictureData = ({});
+        viewing = -1;
+        status = m.name + " is working…";
+        question = null;
+        reconnecting = false;
+        storeSet("pending", { target: m.target, name: m.name, sent: m.text, since: m.since, rid: m.rid,
+                              shown: youWrote, at: Date.now() });
+        const g = ++gen;
+        poll(g, m.target, m.text, m.since, "", m.rid);
+        // The tab took this message, so its turn before is over; if that
+        // reply's end was not here yet, get it, until the new reply starts.
+        if (before) call("chat.reply", { target: before.target, sent: before.sent, since: before.since, wait: 0,
+                                         have: "", asked: "", whole: true }, function (r) {
+            if (closed || g !== gen || !follow || follow.have !== "" || !r.ok || !r.data || !r.data.text) return;
+            replyText = plain(r.data.text);
+            page = 0;
+            if (r.data.pictures && r.data.pictures.length) showPictures(r.data.pictures);
+        });
+    }
+
+    // ---- a send that did not work, in plain words ------------------------------
+    // Why the PC did not type it: its code, or for an older bridge its error
+    // text. "" when it was sent, and when nobody knows (a lost answer).
+    function sendCode(r) {
+        if (r.ok) return r.data && r.data.notSent || "";
+        const e = String(r.error);
+        for (const [re, code] of [[/input box is not empty/, "draft"], [/agent is busy/, "busy"], [/menu or question/, "prompt"],
+                                  [/does not show an empty input box/, "notready"], [/changed while typing/, "changed"],
+                                  [/starts with \/ ! or #/, "command"], [/not running Claude|no Claude tab/, "gone"],
+                                  [/could not read the writing|transcription failed/, "unread"],
+                                  [/not connected to the PC/, "offline"]])
+            if (re.test(e)) return code;
+        return "";
+    }
+    // The tab will be free by itself or when somebody deals with it there.
+    // "changed" is not one: somebody is typing there right now.
+    function canWait(code) { return ["busy", "draft", "prompt", "notready"].indexOf(code) >= 0; }
+
+    function fail(code, name, r) {
+        const kept = " Your writing is still below.";
+        const wait = ["wait", "Wait and send"], retry = ["retry", "Try again"], tab = ["tab", "Another tab"], ok = ["ok", "OK"];
+        const read = r.data && r.data.text ? "The PC read: “" + short(r.data.shown || r.data.text) + "”. " : "";
+        const t = {
+            draft: ["Not sent: " + name + " already has unsent text in it",
+                    "That text was left alone." + kept + " Send or clear that text on the PC, or let your message wait until it is gone.",
+                    [wait, tab, ok]],
+            prompt: ["Not sent: " + name + " is asking a question", "Answer it first, or let your message wait until it is answered." + kept,
+                     [wait, tab, ok]],
+            notready: ["Not sent: " + name + " is not ready for a message", "Its input box is not on the screen." + kept, [wait, tab, ok]],
+            busy: ["Not sent: " + name + " is busy", "Tap Try again when it is done." + kept, [retry, tab, ok]],
+            changed: ["Not sent: " + name + " changed while your message was being typed",
+                      "Somebody may be using it on the PC. Have a look there, then try again." + kept, [retry, tab, ok]],
+            command: ["Not sent: it starts with /, ! or #", read + "The agent would run that as a command. Start with a word instead.", [ok]],
+            gone: ["Not sent: " + name + " is closed or was renamed", "Choose a tab, then tap Send again." + kept, [["tab", "Choose a tab"], ok]],
+            unread: ["Not sent: the PC could not read your writing", "Try again, or write it more clearly.", [retry, ok]],
+            offline: ["Can't reach the PC", "Try again when the tablet is online. It will not be sent twice." + kept, [retry, ok]],
+            old: ["Not sent: a message from more than 12 hours ago", "It was still waiting for " + name + ". Tap Send if you still want to send it." , [ok]],
+            unsure: ["Not confirmed: it may have been sent to " + name,
+                     "The PC stopped answering while it was being sent. Look at the tab before you send it again." + kept, [ok]]
+        }[code] || ["Not confirmed: the PC did not say if it was sent",
+                    "Tap Try again: it will not be sent twice." + kept + " (" + r.error + ")", [retry, ok]];
+        notice = { kind: "failed", title: t[0], detail: t[1], buttons: t[2] };
+        status = t[0] + (code === "" ? ". Tap Try again (it will not be sent twice)." : ".");
+    }
+    function short(t) { t = String(t); return t.length > 140 ? t.slice(0, 140) + "…" : t; }
+
+    function act(what) {
+        if (what === "cancel") { cancelHeld(); return; }
+        notice = null;
+        if (what === "retry") send();
+        else if (what === "wait") send(true);
+        else if (what === "tab") { picker.visible = true; loadTabs(); }
+    }
+
+    // ---- a message waiting for its tab -------------------------------------------
+    function hold(h) {
+        h.failures = 0;
+        h.cancelled = false;
+        held = h;
+        showHeld();
+        status = "Waiting to send to " + h.name + ".";
+        holdTimer.interval = heldEveryMs;
+        holdTimer.restart();
+    }
+    Timer { id: holdTimer; onTriggered: root.tryHeld() }
+    function showHeld() {
+        const h = held;
+        const t = h.failures ? ["Waiting: can't reach the PC", "Pen chat keeps trying to send your message to " + h.name + "."]
+            : h.code === "draft" ? ["Waiting: " + h.name + " has unsent text in it", "Your message will be sent when that text is sent or cleared on the PC."]
+            : h.code === "prompt" ? ["Waiting: " + h.name + " is asking a question", "Your message will be sent when it is answered."]
+            : h.code === "notready" ? ["Waiting: " + h.name + " is not ready yet", "Your message will be sent when it is."]
+            : ["Waiting: " + h.name + " is busy", "Your message will be sent when it is done."];
+        const n = { kind: "waiting", title: t[0], detail: t[1] + " Keep pen chat open.\n“" + short(h.shown) + "”",
+                    buttons: [["cancel", "Cancel"]] };
+        if (h.cancelled) { n.title = "Cancelling…"; n.detail = "Making sure it was not sent just now."; n.buttons = []; }
+        if (!notice || notice.title !== n.title || notice.detail !== n.detail) notice = n;   // e-ink: redraw only news
+    }
+    function tryHeld() {
+        const h = held;
+        if (!h || heldTrying || closed) return;
+        if (h.unsure && Date.now() - h.unsure > maxUnsureMs) { dropHeld("unsure", {}); return; }
+        const t0 = Date.now();
+        heldTrying = t0;
+        call("chat.send", { target: h.target, tab: h.name, text: h.text, rid: h.rid, refusals: true }, function (r) {
+            heldTrying = 0;
+            if (closed || held !== h) return;
+            const code = sendCode(r), d = r.data || {};
+            if (r.ok && !code) {
+                const late = h.cancelled;
+                sent({ target: h.target, name: h.name, rid: h.rid, ids: h.ids, text: d.text, since: d.since, shown: h.shown });
+                if (late) status = "Too late to cancel: " + h.name + " already has it.";
+                return;
+            }
+            // "offline" never left the tablet; no code at all is a lost answer.
+            if (!code) h.unsure = h.unsure || t0;
+            else if (code !== "offline") h.unsure = 0;      // the PC knows this id, and says it was not typed
+            if (h.cancelled) { cancelHeld(); return; }
+            if (!code || code === "offline") h.failures++;
+            else if (canWait(code)) { h.failures = 0; h.code = code; }
+            else { dropHeld(code, r); return; }
+            showHeld();
+            holdTimer.interval = h.failures ? backoff(h.failures) : heldEveryMs;
+            holdTimer.restart();
+        });
+    }
+    function dropHeld(code, r) {
+        const h = held;
+        held = null;
+        holdTimer.stop();
+        fail(code, h.name, r);
+        saveDraft();
+    }
+    function cancelHeld() {
+        const h = held;
+        if (!h) return;
+        h.cancelled = true;
+        holdTimer.stop();
+        if (heldTrying) { showHeld(); return; }     // its answer says whether it was in time
+        if (h.unsure) { dropHeld("unsure", {}); return; }
+        held = null;
+        notice = null;
+        status = "Cancelled: nothing was sent." + (ink.strokeCount ? " Your writing is still below." : "");
+        saveDraft();
     }
 
     // Follow the reply with long polls. A failed poll is retried with backoff
@@ -344,7 +548,8 @@ Rectangle {
         id: replyBox
         x: 40; y: bar.y + bar.height + 24
         width: parent.width - 80
-        height: 900
+        height: fullHeight - (noticeCard.visible ? noticeCard.height + 20 : 0)
+        readonly property real fullHeight: 900
         radius: 18
         border.width: 3
         border.color: "black"
@@ -434,6 +639,74 @@ Rectangle {
         }
     }
 
+    // ---- what became of Send: sending, waiting, or not sent and what to do --------
+    // Between the reply (which gives up the room) and the pad, so that neither
+    // the writing nor the reply is covered.
+    Rectangle {
+        id: noticeCard
+        objectName: "noticeCard"
+        visible: root.notice !== null
+        x: replyBox.x
+        y: replyBox.y + replyBox.fullHeight - height
+        width: replyBox.width
+        height: noticeHead.height + noticeBody.height + (noticeBody.height > 0 ? 48 : 0)
+        radius: 18
+        border.width: 6
+        border.color: "black"
+        Rectangle {
+            id: noticeHead
+            width: parent.width
+            height: noticeTitle.height + 40
+            radius: 18
+            color: "black"
+            Text {
+                id: noticeTitle
+                objectName: "noticeTitle"
+                x: 30; y: 20
+                width: parent.width - 60
+                text: root.notice ? root.notice.title : ""
+                textFormat: Text.PlainText
+                color: "white"
+                font.pixelSize: 48
+                font.bold: true
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+        }
+        Column {
+            id: noticeBody
+            x: 30; y: noticeHead.height + 24
+            width: parent.width - 60
+            spacing: 24
+            Text {
+                visible: text !== ""
+                width: parent.width
+                text: root.notice ? root.notice.detail : ""
+                textFormat: Text.PlainText
+                font.pixelSize: 38
+                wrapMode: Text.Wrap
+            }
+            Row {
+                visible: noticeButtons.count > 0
+                spacing: 24
+                Repeater {
+                    id: noticeButtons
+                    model: root.notice ? root.notice.buttons : []
+                    BigButton {
+                        required property var modelData
+                        required property int index
+                        objectName: "notice_" + modelData[0]
+                        width: 460; height: 110
+                        primary: index === 0 && root.notice.kind === "failed"
+                        label: modelData[1]
+                        onTapped: root.act(modelData[0])
+                    }
+                }
+            }
+        }
+    }
+
     // ---- a question from the tab (permission prompt), over the reply -----------
     // It may grow over the pad for long choices; its text is paged.
     QuestionCard {
@@ -441,7 +714,7 @@ Rectangle {
         x: replyBox.x; y: replyBox.y
         z: 1
         width: replyBox.width
-        minHeight: replyBox.height
+        minHeight: replyBox.fullHeight
         maxHeight: root.height - y - 40 - 120 - 24
         question: root.question
         message: root.status
@@ -451,7 +724,7 @@ Rectangle {
 
     Text {
         id: statusLine
-        x: 40; y: replyBox.y + replyBox.height + 14
+        x: 40; y: replyBox.y + replyBox.fullHeight + 14
         width: parent.width - 80
         text: root.status
         font.pixelSize: 32
@@ -495,10 +768,11 @@ Rectangle {
         x: 40; y: parent.height - 40 - 120
         spacing: 30
         BigButton {
+            objectName: "clearButton"
             width: 380
             label: "Clear"
             enabledLook: ink.strokeCount > 0 || ink.hasStroke
-            onTapped: { ink.clear(); root.saveDraft(); }
+            onTapped: { ink.clear(); root.cancelHeld(); root.saveDraft(); }   // a waiting message goes too
         }
         BigButton {
             objectName: "modeButton"
@@ -509,8 +783,9 @@ Rectangle {
         BigButton {
             width: 1620 - 80 - 30 * 2 - 380 * 2
             primary: true
-            label: root.busy ? (root.drawMode ? "Sending…" : "Reading…") : root.drawMode ? "Send drawing" : "Send"
-            enabledLook: !root.busy && root.target !== "" && (ink.strokeCount > 0 || ink.hasStroke)
+            objectName: "sendButton"
+            label: root.held ? "Waiting…" : root.busy ? (root.drawMode ? "Sending…" : "Reading…") : root.drawMode ? "Send drawing" : "Send"
+            enabledLook: !root.busy && !root.held && root.target !== "" && (ink.strokeCount > 0 || ink.hasStroke)
             onTapped: root.send()
         }
     }
