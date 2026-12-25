@@ -7,8 +7,8 @@ a line, 2 seconds for a full one on one of the tablet's two cores (estimated), a
 word in 8 wrong where today's reader, Claude, got none; on hard lines every second word against 1 in 30.
 
 **Recommendation: a quick draft on the tablet, with the PC correcting it.** The draft shows what the tablet
-made of each line while you write; what is typed into a Claude tab stays the PC's reading. The draft goes to
-an agent only when you tap it to say it is right, for example when the PC cannot be reached.
+made of each line while you write; what is typed into a Claude tab stays the PC's reading. The draft itself
+goes to an agent only when you tap it to say it is right, for example when the PC's reading fails or takes long.
 Reading everything on the tablet is not worth it today: the message goes to an agent on the PC anyway, so the PC
 has to be reachable, and a wrong word in an instruction costs more than the seconds saved.
 
@@ -130,7 +130,7 @@ With 0.067 to 0.094 (all **estimates**, never run on a tablet; one core at 1.0 G
 | | For | Against |
 |---|---|---|
 | All on the tablet | no picture of the writing goes to Anthropic; free; works without a link | about 1 word in 8 wrong at best; the text goes to an agent on the PC anyway |
-| **Draft on the tablet, PC corrects** | you see each line read 1 to 3 s after writing it, and a badly formed word can be rewritten before Send; usable when Claude is not reachable | more to build and keep working; two readings can differ |
+| **Draft on the tablet, PC corrects** | you see each line read 1 to 3 s after writing it, and a badly formed word can be rewritten before Send; something to send when the PC's reading fails | more to build and keep working; two readings can differ |
 | As it is | nothing to do; the best reading | nothing to see until after Send |
 
 If keeping writing away from Anthropic is the wish, there is a fourth way that was not tested: a larger open reader on this PC. That has far more
