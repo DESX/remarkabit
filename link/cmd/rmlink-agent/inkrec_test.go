@@ -110,3 +110,16 @@ func TestInkLogDumpsAPastWindowWithAppLines(t *testing.T) {
 		t.Errorf("app.log has %d lines", n)
 	}
 }
+
+func TestLineTimeOffsetLayouts(t *testing.T) {
+	want := time.Date(2026, 12, 25, 0, 35, 32, 100000000, time.UTC)
+	for _, s := range []string{"2026-12-25T00:35:32.100000+00:00", "2026-12-25T00:35:32.100000+0000",
+		"2026-12-25T02:35:32.100000+02:00", "2026-12-25T02:35:32.100000+0200", "2026-12-25T00:35:32.100000Z"} {
+		if got := lineTime(s + " reMarkable xochitl[1]: [remarkabit] pen down"); !got.Equal(want) {
+			t.Errorf("%s: %v", s, got)
+		}
+	}
+	if got := lineTime("-- No entries --"); !got.IsZero() {
+		t.Errorf("not a journal line: %v", got)
+	}
+}

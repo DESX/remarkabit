@@ -201,9 +201,16 @@ var journalSince = func(since time.Time) []string {
 	return lines
 }
 
+// lineTime is a journal line's time, zero if it has none. The offset is
+// "+00:00" from newer systemd and "+0000" from older.
 func lineTime(l string) time.Time {
-	t, _ := time.Parse("2006-01-02T15:04:05.999999Z07:00", strings.SplitN(l, " ", 2)[0])
-	return t
+	s := strings.SplitN(l, " ", 2)[0]
+	for _, layout := range []string{"2006-01-02T15:04:05.999999Z07:00", "2006-01-02T15:04:05.999999Z0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // copyAppLines appends the apps' new lines to app.log (two files of 1 MB).
