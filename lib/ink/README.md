@@ -1,4 +1,4 @@
-# lib/ink: pen ink with palm rejection
+# lib/ink: pen ink that a palm cannot break
 
 Shared by every remarkabit app (maze, pen chat, diagrams). `scripts/build-app.sh`
 packs it into each app as `ui/ink/`, so an app's QML does `import "ink"`.
@@ -28,13 +28,14 @@ the InkLayer's terms only if both have the same geometry.
 | | |
 |---|---|
 | `down(x, y)`, `move(x, y)`, `up()` | pen samples only; never a finger or palm |
-| `retracted(samples, points)` | ink from earlier samples was found to be palm and was removed |
+| `retracted(samples, points)` | kept for old apps; never emitted (nothing is retracted any more) |
 | `penIsDown`, `penNear` | pen down; pen down, hovering or used in the last `nearMs` |
-| `inPalmRegion(x, y)` | is this point under (or by) a touch contact right now |
-| `moves`, `rejected` | counts for the current stroke |
-| `debug` | log every reject, retract and pen up with reasons to the journal (`[remarkabit] pen ...`) |
+| `streaming` | strokes come from the digitizer stream (true on the tablet) |
+| `inPalmRegion(x, y)` | is this point under (or by) a touch contact right now (TapArea, mouse fallback) |
+| `moves`, `rejected` | counts for the current stroke (`rejected` only in the mouse fallback) |
+| `debug` | log every pen down and up with sample counts to the journal (`[remarkabit] pen ...`) |
 | `acceptTouch` | desktop preview: every mouse event is the pen |
-| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `ghostMs` 1500, `reviseMs` 1000, `landSlackMs` 150, `maxJump` 120, `detourMax` 3, `liftMs` 120, `nearMs` 1500, `ghostMaxMs` 8000, `contPx` 25, `contMs` 60 |
+| tuning | `regionPad` 36, `minContact` 24, `lingerMs` 300, `keepPx` 80, `liftMs` 120, `nearMs` 1500 |
 
 ### InkLayer (Item)
 
@@ -63,36 +64,43 @@ Per-app registry the three share: `pens`, `inks`, `near()`, `touchEcho(item, x, 
 `retract(ids)`, and `sampleId` (the pen sample being delivered, which InkLayer
 tags its points with).
 
-## How it tells the pen from the palm
+## How it keeps the pen and ignores the palm
 
-What xochitl gives an AppLoad app (measured on the rM2, OS 3.29.1):
+The rule, from the person writing: once a pen stroke has begun, every sample
+of it is kept: nothing dropped, cut or retracted, and a hand never changes a
+stroke. Rejection may only act right at the palm, away from the writing.
 
-- The pen is plain mouse events (`MouseEventNotSynthesized`, no pressure).
-- A finger or palm comes as touch contacts **and** as mouse moves to the
-  contact's position that look exactly like the pen's.
-- A finger touching down while the pen draws can steal the mouse grab with no
-  release; a finger lifting sends a synthesized release.
+What xochitl gives an AppLoad app (measured on the rM2, OS 3.29.1): the pen
+as plain mouse events, and a finger or palm as touch contacts **and** as
+presses, moves and releases of that same mouse. With a palm down, Qt then
+cancels or restarts the pen's stroke ("pen up (canceled)", "new press before
+the release", "grab lost while down" in the user's try on 25 Dec 2026), so
+words broke although no rejected sample was near the writing. No filter on
+mouse events can undo that.
 
-So PenInput:
+So on the tablet PenInput does not use the mouse for ink:
 
-1. **Models the palm.** A MultiPointTouchArea under the pen area takes every
-   touch (so Qt makes no mouse events out of them) and tracks each contact:
-   position, size, when it landed. The palm region is a box around each contact
-   (its size plus `regionPad`), kept `lingerMs` after it lifts. When the
-   touchscreen cancels contacts (it does while the pen is down), they stay as
-   ghosts that follow the copies landing in them, until the pen lifts and
-   `ghostMs` pass.
-2. **Draws at once.** Every sample outside the region goes to `move()` the
-   moment it arrives; nothing waits for later samples.
-3. **Revises.** Every sample is kept for `reviseMs`. When a contact lands or
-   moves, ink drawn inside its box since just before it landed is retracted.
-   A detour that jumps more than `maxJump` px off the line and comes back
-   within `detourMax` samples is retracted too (a palm copy that arrived before
-   its contact; the pen cannot move like that) and becomes a ghost contact.
-   Retraction only removes the samples it names and rejoins the line from the
-   points around them, so the pen's own line stays whole.
-4. **Keeps the stroke whole.** Its own pen-down state ignores synthesized
-   releases, and a lost grab ends the stroke only after `liftMs` with no moves.
+1. **The digitizer, directly.** The link agent reads `/dev/input/event1` (the
+   Wacom digitizer, which only ever reports the pen) and streams every report
+   over a loopback WebSocket, `ws://127.0.0.1:8896/pen`
+   (`link/cmd/rmlink-agent/penstream.go`; `PenStream.qml` here). A stroke is
+   tip down to tip up; every sample is drawn the moment it arrives. Touch
+   takes no part.
+2. **Whose stroke.** The PenInput the pen came down on owns the stroke: the
+   point is inside it, it is visible, and nothing else (a card, a dialog) is on
+   top there. It keeps the whole stroke, even where it leaves the area.
+3. **The mouse is evidence only.** PenInput still takes the mouse events on
+   its area (so nothing under it gets them) and counts them per stroke.
+4. **Fallback.** Without the stream (the desktop preview, an older agent, or a
+   stream that stays silent while the pen draws by mouse) the mouse is used,
+   under the same rule: nothing is retracted, only a sample inside a touch
+   contact's box and more than `keepPx` from the line is left out, and a
+   press near recent writing is always the pen.
+
+Evidence: the agent keeps the raw pen and touch events of the last minutes;
+`ssh rm2 'wget -qO- "http://127.0.0.1:8896/inklog?sec=300&note=why"'` writes
+them, the pen samples and strokes made from them, and the apps' own log lines
+for the same time to `/home/root/.local/state/remarkabit/inklog/`.
 
 ## Checking it
 
@@ -104,11 +112,6 @@ pen hovering over a palm ghost and then writing through it, plus pen latency
 (sample in to pixel in the app's buffer) with and without a palm.
 Injected events are not the real hardware; a real hand can differ.
 
-Last run (24 Dec 2026): all pass, 0 gaps, 0 palm ink; latency median 12 ms
-(p95 14) without a palm, 23 ms (p95 35) with one.
-
-Ghosts (contacts the touchscreen stopped reporting, and far detours) are fed
-only by samples already refused during a stroke, never by hover, and live at
-most `ghostMaxMs`. A sample within `contPx` of the last pen sample (within
-`contMs`) is always the pen. Before this, a ghost could follow the hovering
-pen and refuse real strokes (seen on the device: 11 to 30 samples of a stroke).
+Last run (25 Dec 2026, digitizer stream): all pass, 0 gaps, 0 palm ink, every
+stroke from the digitizer with all its samples inked; latency median 14 ms
+(p95 16) without a palm, 18.5 ms (p95 20) with one.
