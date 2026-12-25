@@ -19,7 +19,7 @@ cd "$here"
 build() { local out=$1 v=$2; shift 2; go build "$@" -ldflags "-X main.agentVersion=$v ${LD:-}" -o "$bin/$out" ./cmd/rmlink-agent; }
 go build -o "$bin/" ./cmd/rmlink-bridge ./cmd/rmctl
 build A old1; build B new2
-for f in crash hang late; do LD="-X main.fault=$f" build $f "bad-$f" -tags faults; done
+for f in crash hang late slow brief; do LD="-X main.fault=$f" build $f "bad-$f" -tags faults; done
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -o "$bin/arm" ./cmd/rmlink-agent
 echo 'just some text' >"$bin/text"
 head -c 3000000 "$bin/B" >"$bin/half"
@@ -37,7 +37,7 @@ setup() {
   echo "{\"url\":\"ws://127.0.0.1:$port/ws\"}" >"$HOME/agent/link.json"
   cp "$bin/A" "$dir/rmlink-agent"
   cat >"$HOME/service.sh" <<S
-export RMLINK_DIR=$dir RMLINK_TRIAL_SECONDS=${TRIAL:-8} RMLINK_MIN_SECONDS=${MIN:-2} RMLINK_INKLOG_DIR=$HOME/ink
+export RMLINK_DIR=$dir RMLINK_TRIAL_SECONDS=${TRIAL:-8} RMLINK_MIN_SECONDS=${MIN:-2} RMLINK_RESTART_SECONDS=0.3 RMLINK_INKLOG_DIR=$HOME/ink
 while :; do ${SHELL_:-$BB} $here/../device/agent-run.sh -config $HOME/agent -apps $HOME/apps -app-api 127.0.0.1:$((port + 1000)) -pen "" -touch ""; sleep 0.3; done
 S
   bridge_on; power_on; wait_for A
@@ -82,7 +82,7 @@ t_good() {
   "$bin/rmctl" status | grep -q '"maze": "1224-abc"' || fail "no app version in status"
   power_cut; power_on; wait_for B
   update "$bin/B" && fail "same agent taken again"; grep -q 'already running' "$HOME/out" || fail "wrong reason"
-  update "$bin/A" || fail "second update"; wait_for A; in_place A
+  local x; for x in A B A B A; do update "$bin/$x" || fail "update to $x"; wait_for $x; in_place $x; done # quick handovers are no short runs
   pass "good agent: tried, kept, old one kept as .old, survives a restart, can be updated again; status shows versions"
 }
 t_refused() {
@@ -179,9 +179,57 @@ P
   power_on; wait_for A
   update "$bin/B" && fail "reported as updated"
   [[ -e $HOME/was-cut ]] || fail "the link was not cut"
+  grep -q 'not updated, agent old1 keeps running: .*reply was lost' "$HOME/out" || fail "wrong report"
   wait_for A; in_place A
   update "$bin/B" || fail "second try"; wait_for B; in_place B
   pass "link cut in the middle of the transfer: nothing changed; the next try works"
+}
+t_lostreply() { # how, port: the connection breaks (reset, or closed in good order) while the new agent is checked, so the reply is lost
+  setup "lost-$1" "$2"
+  power_cut
+  cat >"$HOME/proxy.py" <<'P'
+import os, select, socket, struct, sys, threading
+up, listen, how, flag = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+s = socket.create_server(("127.0.0.1", listen))
+def serve(c):
+    u = socket.create_connection(("127.0.0.1", up))
+    try:
+        while True:
+            if os.path.exists(flag):
+                os.rename(flag, flag + ".done")
+                if how == "reset": c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                break
+            for a in select.select([c, u], [], [], 0.05)[0]:
+                d = a.recv(65536)
+                if not d: return
+                (u if a is c else c).sendall(d)
+    except OSError: pass
+    finally: c.close(); u.close()
+while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+P
+  start python3 "$HOME/proxy.py" $port $((port + 2000)) "$1" "$HOME/cut"; sleep 0.5
+  echo "{\"url\":\"ws://127.0.0.1:$((port + 2000))/ws\"}" >"$HOME/agent/link.json"
+  power_on; wait_for A
+  update "$bin/slow" & local u=$!
+  for _ in $(seq 300); do [[ -n $(find "$dir" -name '.incoming-agent-*' -perm -100) ]] && break; sleep 0.02; done
+  touch "$HOME/cut"
+  for _ in $(seq 40); do [[ -e $HOME/cut.done ]] && break; sleep 0.05; done
+  [[ -e $HOME/cut.done && ! -e $dir/rmlink-agent.next && ! -e $dir/rmlink-agent.trying ]] || fail "the link was not cut during the check"
+  wait $u || fail "not reported as updated"
+  grep -q 'no reply to the update' "$HOME/out" && grep -q 'updated: agent old1 -> bad-slow' "$HOME/out" || fail "wrong report"
+  wait_for slow; in_place slow
+  update "$bin/B" || fail "no update possible afterwards"; wait_for B; in_place B
+  pass "link $3 between the check and the reply: the new agent is tried all the same, and rmctl reports it"
+}
+t_brief() { # it passes the trial and is kept, then dies soon after every start
+  setup brief 19111
+  update "$bin/brief" || true # seen as updated, or already gone again
+  for _ in $(seq 300); do grep -q '^failed' "$dir/update-result" && break; sleep 0.1; done
+  grep -q '^failed, back to the old agent: the new one ended 3 times in a row' "$dir/update-result" || fail "no way back: $(cat "$dir/update-result")"
+  [[ $(grep -c 'short run' "$HOME/service.log") == 3 ]] || fail "not after 3 short runs"
+  wait_for A; in_place A
+  update "$bin/B" || fail "no update possible afterwards"; wait_for B; in_place B
+  pass "agent that is kept, then dies soon after each start: back to the old one after 3 short runs; a good one can follow"
 }
 t_full() { # a 40 MB file system in a container, really full
   setup full 19108; power_cut
@@ -283,6 +331,9 @@ run t_fault late 19104 'it stopped by itself after [0-9]* s (exit code 4)' "conn
 run t_offline
 run t_nowatch
 run t_linkcut
+run t_lostreply reset 19109 reset
+run t_lostreply close 19110 closed
+run t_brief
 if docker image inspect ubuntu:24.04 >/dev/null 2>&1; then run t_full; else run t_limit; fi
 settle
 fi

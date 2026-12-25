@@ -193,18 +193,22 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
 - Services on the PC: `systemctl --user status remarkabit-bridge remarkabit-cloudflared`.
 
 ### Updating the link agent
-`make update-agent` builds the agent, sends it over the link and waits for the outcome (about half a minute if
+`make update-agent` builds the agent, sends it over the link and waits for the outcome (two to three minutes if
 all is well). The pen stream pauses for some seconds, so it is refused while the pen or screen is in use
 (`RM_FORCE=1` skips that check).
 - **Checked before anything changes**: size, SHA-256, a program for the tablet's processor, and a self-test
   run that reads the config and must report a version and that it can be updated in turn.
 - **On trial**: the launcher `agent-run.sh` then runs it beside the installed one, which stays in place. It is kept only
-  once the PC has answered it over the link, its local app API is up and it has run 20 s; then it
+  once the PC has answered it over the link, its local app API is up and it has run 2 minutes; then it
   replaces the old agent with one rename, and the old one stays as `rmlink-agent.old`.
 - **Back to the old one by itself**: if the new agent stops, hangs or has not reached the PC within 5 minutes
   (counted while the tablet is awake), or if the power goes or the service restarts during the trial. The
   reason is in `rmctl status` (`agent_update`, `last`). It does not matter whether `rmctl` is still running.
-- What it cannot catch: an agent that passes the trial and breaks later. Send the previous version again, or
+- **Also after the trial**: an agent that ends by itself within 10 minutes of its start, 3 times in a row, is
+  replaced by `rmlink-agent.old`.
+- **The reply gets lost** (the link breaks during the check): the tablet tries the new agent all the same, and
+  `rmctl` keeps asking until it knows which agent runs.
+- What it cannot catch: an agent that passes the trial and later misbehaves without ending. Send the previous version again, or
   over USB: `ssh rm2 'cd remarkabit && cp rmlink-agent.old a && mv a rmlink-agent && systemctl restart remarkabit-link'`.
 - The launcher and the systemd unit are never changed over the link, only over USB (`scripts/link-provision.sh`).
 

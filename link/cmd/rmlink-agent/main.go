@@ -400,6 +400,12 @@ func handle(c *wire.Conn, m wire.Msg) error {
 		fail(fmt.Errorf("unknown command %q", m.Type))
 	}
 	if err := c.Send(reply); err != nil {
+		if e, ok := after.(errHandover); ok {
+			// The new agent is staged: without the handover this one would run on and
+			// refuse every update. The PC learns the outcome from the next status.
+			log.Printf("update: the reply was lost: %v", err)
+			return e
+		}
 		return err
 	}
 	return after

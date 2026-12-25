@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -78,13 +79,19 @@ func call(m wire.Msg, timeout int) map[string]any {
 	return d
 }
 
+// tabletError is the tablet's own answer that it did not do it. After any other
+// error it may have: only the reply is missing.
+type tabletError struct{ reason any }
+
+func (e tabletError) Error() string { return fmt.Sprintf("tablet: %v", e.reason) }
+
 func tryCall(m wire.Msg, timeout int) (map[string]any, error) {
 	out, err := try("POST", "/call?timeout="+strconv.Itoa(timeout), m)
 	if err != nil {
 		return nil, err
 	}
 	if ok, _ := out["ok"].(bool); !ok {
-		return nil, fmt.Errorf("tablet: %v", out["error"])
+		return nil, tabletError{out["error"]}
 	}
 	d, _ := out["data"].(map[string]any)
 	return d, nil
@@ -125,11 +132,17 @@ func updateAgent(file string, force bool) {
 	}
 	data, _ := json.Marshal(map[string]any{"size": len(b), "sha256": sha, "force": force})
 	r, err := tryCall(wire.Msg{Type: "update_agent", Data: data, Blob: gz.Bytes()}, 240)
-	if err != nil {
-		die("not updated, agent %v keeps running: %v", before["agent"], err)
-	}
+	lost := err
 	secs, _ := r["trial_seconds"].(float64)
-	fmt.Printf("agent %v sent (%d bytes) and checked; the tablet tries it for up to %.0f s\n", r["version"], len(b), secs)
+	switch {
+	case errors.As(err, new(tabletError)):
+		die("not updated, agent %v keeps running: %v", before["agent"], err)
+	case err != nil:
+		secs = 300 // the launcher's default
+		fmt.Printf("no reply to the update (%v); asking the tablet what became of it\n", err)
+	default:
+		fmt.Printf("agent %v sent (%d bytes) and checked; the tablet tries it for up to %.0f s\n", r["version"], len(b), secs)
+	}
 	for end := time.Now().Add(time.Duration(secs)*time.Second + 90*time.Second); time.Now().Before(end); time.Sleep(time.Second) {
 		st, err := tryCall(wire.Msg{Type: "status"}, 10)
 		if err != nil {
@@ -142,6 +155,10 @@ func updateAgent(file string, force bool) {
 			return
 		case st["agent_sha256"] != sha && st["agent_started"] != before["agent_started"]:
 			die("not updated, the tablet runs agent %v: %v", st["agent"], up["last"])
+		case lost != nil && st["agent_started"] == before["agent_started"] && up["ready"] == true:
+			// Still the same run, and nothing staged. The tablet does one command at a
+			// time, so it is not still checking the new agent either.
+			die("not updated, agent %v keeps running: the new one did not arrive whole or was refused, and the reply was lost: %v", st["agent"], lost)
 		}
 	}
 	die("the tablet has not come back yet (asleep or offline?). It keeps the new agent only if that reached this PC, else the old one: see rmctl status")

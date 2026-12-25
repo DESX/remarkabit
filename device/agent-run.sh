@@ -16,10 +16,19 @@
 # it stops, hangs or never gets through, it is killed and the old one starts. If
 # the power goes (or this script dies) during the trial, .trying is still there at
 # the next start: that means failed, so the old agent runs.
+#
+# This script stays as the agent's parent and starts it again when it ends. An agent
+# that ends by itself soon after its start, SHORT_RUNS times in a row, is replaced by
+# rmlink-agent.old: it may have passed its trial and still be broken. Handing over to
+# a new agent does not count, nor does a stop from outside (systemctl, a power cut),
+# which ends this script too. The count is only in memory, so it cannot be stale.
 
 DIR=${RMLINK_DIR:-/home/root/remarkabit}
 TRIAL_SECONDS=${RMLINK_TRIAL_SECONDS:-300} # to reach the PC; counted while the tablet is awake
-MIN_SECONDS=${RMLINK_MIN_SECONDS:-20}      # and it must have run at least this long
+MIN_SECONDS=${RMLINK_MIN_SECONDS:-120}     # and it must have run this long: past the link's first keepalive (25 s) and read timeout (75 s)
+SHORT_SECONDS=${RMLINK_SHORT_SECONDS:-600} # a run that ends by itself before this is a short one
+SHORT_RUNS=3                               # so many in a row: back to .old
+RESTART_SECONDS=${RMLINK_RESTART_SECONDS:-5}
 CUR=$DIR/rmlink-agent
 NEXT=$CUR.next
 TRYING=$CUR.trying
@@ -35,6 +44,8 @@ result() {
 	{ printf '%s\n' "$*" >"$DIR/update-result"; } 2>/dev/null
 }
 
+uptime_s() { read -r up _ </proc/uptime && echo "${up%%.*}"; } # the wall clock may jump
+
 # Put the agent on trial in place of the old one, which stays as .old.
 keep() {
 	if [ -e "$CUR" ]; then
@@ -44,6 +55,7 @@ keep() {
 	mv -f "$TRYING" "$CUR"
 }
 
+# Try the new agent: true if it was kept (and has ended since), false if the old one is to run.
 try() {
 	result "trying the new agent"
 	RMLINK_TRIAL=1 "$TRYING" "$@" &
@@ -59,11 +71,13 @@ try() {
 		fi
 		if [ -e "$OK" ] && [ "$n" -ge "$MIN_SECONDS" ]; then
 			if keep; then
+				short=0 # what the old agent did says nothing about this one
 				rm -f "$OK"
 				result "updated"
 				sync
 				wait "$pid"
-				exit $? # the service starts again, with the new agent in place
+				code=$?
+				return 0
 			fi
 			why="it could not be put in place"
 			break
@@ -78,24 +92,49 @@ try() {
 	result "failed, back to the old agent: $why" # before .trying goes, see "updated" below
 	rm -f "$TRYING" "$OK"
 	sync
+	return 1
 }
 
-rm -f "$DIR"/.incoming-agent-* "$OK" "$OLD.tmp" # what a power cut may have left
-if [ -e "$TRYING" ]; then
-	rm -f "$TRYING" "$NEXT"
-	sync
-	result "failed, back to the old agent: the tablet or its link service restarted during the trial"
-elif [ -e "$NEXT" ]; then
-	# On disk as .trying before it runs, so that a power cut from here on counts as failed.
-	if [ ! -e "$OK" ] && mv -f "$NEXT" "$TRYING" && sync; then
-		try "$@"
-	else
-		rm -f "$NEXT"
-		result "failed, still the old agent: the trial could not be recorded on disk"
+# One run of an agent, a trial first if there is a new one. Sets code, its exit code.
+run() {
+	rm -f "$DIR"/.incoming-agent-* "$OK" "$OLD.tmp" # what a power cut may have left
+	if [ -e "$TRYING" ]; then
+		rm -f "$TRYING" "$NEXT"
+		sync
+		result "failed, back to the old agent: the tablet or its link service restarted during the trial"
+	elif [ -e "$NEXT" ]; then
+		# On disk as .trying before it runs, so that a power cut from here on counts as failed.
+		if [ ! -e "$OK" ] && mv -f "$NEXT" "$TRYING" && sync; then
+			try "$@" && return
+		else
+			rm -f "$NEXT"
+			result "failed, still the old agent: the trial could not be recorded on disk"
+		fi
+	elif [ "$(cat "$DIR/update-result" 2>/dev/null)" = "trying the new agent" ]; then
+		result "updated" # cut just after the new agent was put in place
 	fi
-elif [ "$(cat "$DIR/update-result" 2>/dev/null)" = "trying the new agent" ]; then
-	result "updated" # cut just after the new agent was put in place
-fi
 
-[ -s "$CUR" ] && [ -x "$CUR" ] || CUR=$OLD
-exec "$CUR" "$@"
+	if [ -s "$CUR" ] && [ -x "$CUR" ]; then "$CUR" "$@"; else "$OLD" "$@"; fi
+	code=$?
+}
+
+short=0
+while :; do
+	began=$(uptime_s)
+	run "$@"
+	ran=$(($(uptime_s) - began))
+	if [ -e "$NEXT" ]; then
+		: # it handed over
+	elif [ "$ran" -ge "$SHORT_SECONDS" ]; then
+		short=0
+	else
+		short=$((short + 1))
+		echo "agent-run: the agent ended after $ran s (exit code $code), short run $short"
+		if [ "$short" -ge "$SHORT_RUNS" ] && [ -s "$OLD" ] && [ -x "$OLD" ] && mv -f "$OLD" "$CUR"; then
+			short=0
+			result "failed, back to the old agent: the new one ended $SHORT_RUNS times in a row within $SHORT_SECONDS s (last exit code $code)"
+			sync
+		fi
+	fi
+	sleep "$RESTART_SECONDS"
+done

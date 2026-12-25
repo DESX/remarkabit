@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"slices"
 	"time"
 )
 
@@ -13,6 +14,13 @@ import (
 var fault string
 
 func init() {
+	check := slices.Contains(os.Args, "-selftest")
+	switch {
+	case fault == "slow" && check: // sound, but its self-test leaves time to cut the link
+		time.Sleep(3 * time.Second)
+	case fault == "brief" && !check: // passes the trial, then dies, at every start
+		go func() { time.Sleep(4 * time.Second); os.Exit(5) }()
+	}
 	if os.Getenv("RMLINK_TRIAL") == "" {
 		return
 	}
