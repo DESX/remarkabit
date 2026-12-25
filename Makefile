@@ -9,13 +9,15 @@
 #   make reinstall             re-apply system changes after an OS update (USB)
 #   make link-test             unit + local end-to-end tests of the Cloudflare link
 #   make link-install          rebuild/restart bridge + tunnel, re-provision the tablet (USB)
+#   make update-agent          build the tablet's link agent and send it over the link; the tablet
+#                              goes back to the old one by itself if the new one does not work
 #   make rotate-key            new shared key, pushed to the tablet over the link
 SHELL := /bin/bash
 APP ?= maze
 PY  := .tools/venv/bin/python
 export LD_LIBRARY_PATH := $(CURDIR)/.tools/sysroot/usr/lib/x86_64-linux-gnu
 
-.PHONY: tools build preview deploy restart logs reinstall link-test link-install rotate-key ink-test shot
+.PHONY: tools build preview deploy restart logs reinstall link-test link-install update-agent rotate-key ink-test shot
 tools:
 	python3 -m venv .tools/venv && $(PY) -m pip install -q PySide6-Essentials
 	mkdir -p .tools/debs .tools/sysroot && cd .tools/debs && \
@@ -50,7 +52,7 @@ logs:
 	. scripts/rm-host.sh && if [[ $$RM_VIA == usb ]]; then ssh rm2 'journalctl -u xochitl -f -n 50 | grep -v "Hashed derived"'; else $$RMCTL logs 100; fi
 
 link-test:
-	cd link && go test ./... && ./test-local.sh
+	cd link && go test ./... && ./test-local.sh && ./test-update.sh
 
 link-install:
 	cd link && go build -o ../build/link/ ./cmd/rmlink-bridge ./cmd/rmctl
@@ -58,6 +60,12 @@ link-install:
 	cp host/systemd/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload
 	systemctl --user restart remarkabit-bridge remarkabit-cloudflared
 	scripts/link-provision.sh
+
+# RM_FORCE=1: also while the pen or screen is in use (the pen stream pauses for some seconds).
+update-agent:
+	scripts/build-agent.sh
+	cd link && go build -o ../build/link/ ./cmd/rmctl
+	build/link/rmctl update-agent $(if $(filter 1,$(RM_FORCE)),--force) build/link/rmlink-agent-armv7
 
 rotate-key:
 	~/.local/opt/remarkabit/rmctl rotate

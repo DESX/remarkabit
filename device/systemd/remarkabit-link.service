@@ -7,7 +7,8 @@ After=network-online.target home.mount
 Requires=home.mount
 
 [Service]
-ExecStart=/home/root/remarkabit/rmlink-agent
+# The launcher runs the agent and tries new ones sent over the link (device/agent-run.sh).
+ExecStart=/bin/sh /home/root/remarkabit/agent-run.sh
 Restart=always
 RestartSec=5
 

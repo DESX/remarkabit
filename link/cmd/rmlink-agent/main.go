@@ -28,13 +28,12 @@ import (
 	"remarkabit/link/internal/wire"
 )
 
-const agentVersion = "1"
-
 var (
-	confDir  = flag.String("config", "/home/root/.config/remarkabit", "config directory (link.json, link.key)")
-	appsRoot = flag.String("apps", "/home/root/xovi/exthome/appload", "AppLoad application directory")
-	appAddr  = flag.String("app-api", "127.0.0.1:8896", "local HTTP API for apps on the tablet (empty: off)")
-	once     = flag.Bool("once", false, "connect, send hello, wait for one ping round, exit (for testing)")
+	confDir   = flag.String("config", "/home/root/.config/remarkabit", "config directory (link.json, link.key)")
+	appsRoot  = flag.String("apps", "/home/root/xovi/exthome/appload", "AppLoad application directory")
+	appAddr   = flag.String("app-api", "127.0.0.1:8896", "local HTTP API for apps on the tablet (empty: off)")
+	selfTestF = flag.Bool("selftest", false, "load the config, print the version, exit (how a new agent is checked)")
+	once      = flag.Bool("once", false, "connect, send hello, wait for one ping round, exit (for testing)")
 
 	bootScript = flag.String("boot-script", "/home/root/remarkabit/boot.sh", "the boot breaker (its 'status' allows restarts)")
 	xoviStart  = flag.String("xovi-start", "/home/root/xovi/start", "restarts xochitl with xovi")
@@ -94,11 +93,15 @@ func battery() string {
 }
 
 func status() map[string]any {
-	var apps []string
+	apps := map[string]string{} // name -> build id
 	ents, _ := os.ReadDir(*appsRoot)
 	for _, e := range ents {
 		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-			apps = append(apps, e.Name())
+			id := readFirstLine(filepath.Join(*appsRoot, e.Name(), "build-id")) // scripts/build-app.sh
+			if id == "" {
+				id = "unknown"
+			}
+			apps[e.Name()] = id
 		}
 	}
 	host, _ := os.Hostname()
@@ -109,6 +112,7 @@ func status() map[string]any {
 	return map[string]any{
 		"host": host, "os": osVersion(), "battery": battery(), "apps": apps, "xovi": xovi,
 		"uptime": readFirstLine("/proc/uptime"), "agent": agentVersion,
+		"agent_sha256": agentSHA(), "agent_started": startedAt, "agent_update": updateStatus(),
 		"time": time.Now().UTC().Format(time.RFC3339),
 	}
 }
@@ -369,6 +373,16 @@ func handle(c *wire.Conn, m wire.Msg) error {
 			fail(err)
 		}
 		set(map[string]string{"log": strings.Join(keep, "\n")})
+	case "update_agent":
+		var d updateReq
+		json.Unmarshal(m.Data, &d)
+		st, err := stageAgent(d, m.Blob)
+		if err != nil {
+			fail(err)
+			break
+		}
+		set(map[string]any{"version": st.Version, "trial_seconds": trialSeconds()})
+		after = errHandover{st.Version}
 	case "set_key":
 		if len(m.Blob) != secure.KeySize {
 			fail(errors.New("bad key length"))
@@ -404,6 +418,9 @@ func session(ctx context.Context) error {
 	log.Printf("connected to %s with key %s", cfg.URL, k.ID())
 	setLink(c)
 	defer setLink(nil)
+	if onTrial() {
+		go confirmTrial(c)
+	}
 	for {
 		m, err := c.Recv()
 		if err != nil {
@@ -416,6 +433,11 @@ func session(ctx context.Context) error {
 			continue // a late reply to an app call that gave up: never answer a reply
 		}
 		if err := handle(c, m); err != nil {
+			if e, ok := err.(errHandover); ok {
+				time.Sleep(500 * time.Millisecond) // let the reply leave
+				c.Close()
+				handOver(e)
+			}
 			if _, ok := err.(errRekey); ok {
 				log.Printf("key rotated; reconnecting")
 				time.Sleep(500 * time.Millisecond)
@@ -432,6 +454,12 @@ func session(ctx context.Context) error {
 func main() {
 	flag.Parse()
 	log.SetFlags(0)
+	if *selfTestF {
+		if err := selftest(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *appAddr != "" && !*once {
 		go serveApps(*appAddr)
 	}

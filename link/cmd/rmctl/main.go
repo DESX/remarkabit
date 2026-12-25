@@ -1,10 +1,11 @@
 // rmctl drives the tablet through the local rmlink-bridge.
 //
 //	rmctl keygen               create the first shared key (if none)
-//	rmctl status | ping        connection state / round trip through Cloudflare
+//	rmctl status | ping        connection state, versions of agent and apps / round trip through Cloudflare
 //	rmctl deploy <dir> [name]  send an app bundle (e.g. build/maze)
 //	rmctl restart              restart the reMarkable UI with xovi
 //	rmctl logs [lines]         xochitl log
+//	rmctl update-agent [--force] <file>  new link agent, on trial until it has reached this PC
 //	rmctl rotate               new key, pushed over the encrypted link
 package main
 
@@ -13,6 +14,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +43,14 @@ func client() *http.Client {
 func die(f string, a ...any) { fmt.Fprintf(os.Stderr, "rmctl: "+f+"\n", a...); os.Exit(1) }
 
 func do(method, path string, body any) map[string]any {
+	out, err := try(method, path, body)
+	if err != nil {
+		die("%v", err)
+	}
+	return out
+}
+
+func try(method, path string, body any) (map[string]any, error) {
 	var r io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -48,24 +59,92 @@ func do(method, path string, body any) map[string]any {
 	req, _ := http.NewRequest(method, "http://bridge"+path, r)
 	resp, err := client().Do(req)
 	if err != nil {
-		die("bridge not reachable (is remarkabit-bridge.service running?): %v", err)
+		return nil, fmt.Errorf("bridge not reachable (is remarkabit-bridge.service running?): %v", err)
 	}
 	defer resp.Body.Close()
 	var out map[string]any
 	json.NewDecoder(resp.Body).Decode(&out)
 	if resp.StatusCode != 200 {
-		die("%v", out["error"])
+		return nil, fmt.Errorf("%v", out["error"])
 	}
-	return out
+	return out, nil
 }
 
 func call(m wire.Msg, timeout int) map[string]any {
-	out := do("POST", "/call?timeout="+strconv.Itoa(timeout), m)
+	d, err := tryCall(m, timeout)
+	if err != nil {
+		die("%v", err)
+	}
+	return d
+}
+
+func tryCall(m wire.Msg, timeout int) (map[string]any, error) {
+	out, err := try("POST", "/call?timeout="+strconv.Itoa(timeout), m)
+	if err != nil {
+		return nil, err
+	}
 	if ok, _ := out["ok"].(bool); !ok {
-		die("tablet: %v", out["error"])
+		return nil, fmt.Errorf("tablet: %v", out["error"])
 	}
 	d, _ := out["data"].(map[string]any)
-	return d
+	return d, nil
+}
+
+// status is the bridge's view plus, if a tablet is connected, its state now
+// (the bridge itself only knows what the tablet said when it connected).
+func status() map[string]any {
+	st := do("GET", "/status", nil)
+	if on, _ := st["connected"].(bool); on {
+		if d, err := tryCall(wire.Msg{Type: "status"}, 10); err != nil {
+			st["tablet_error"] = err.Error()
+		} else {
+			st["tablet"] = d
+			delete(st, "hello")
+		}
+	}
+	return st
+}
+
+// updateAgent sends a new link agent and waits until the tablet has either kept
+// it or gone back to the old one. The tablet decides by itself; stopping rmctl
+// or losing the connection here changes nothing there.
+func updateAgent(file string, force bool) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		die("%v", err)
+	}
+	h := sha256.Sum256(b)
+	sha := hex.EncodeToString(h[:])
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(b)
+	zw.Close()
+	before := call(wire.Msg{Type: "status"}, 30)
+	if before["agent_update"] == nil {
+		die("the tablet's agent (version %v) cannot update itself yet: install this one once over USB (scripts/link-provision.sh)", before["agent"])
+	}
+	data, _ := json.Marshal(map[string]any{"size": len(b), "sha256": sha, "force": force})
+	r, err := tryCall(wire.Msg{Type: "update_agent", Data: data, Blob: gz.Bytes()}, 240)
+	if err != nil {
+		die("not updated, agent %v keeps running: %v", before["agent"], err)
+	}
+	secs, _ := r["trial_seconds"].(float64)
+	fmt.Printf("agent %v sent (%d bytes) and checked; the tablet tries it for up to %.0f s\n", r["version"], len(b), secs)
+	for end := time.Now().Add(time.Duration(secs)*time.Second + 90*time.Second); time.Now().Before(end); time.Sleep(time.Second) {
+		st, err := tryCall(wire.Msg{Type: "status"}, 10)
+		if err != nil {
+			continue // between two agents
+		}
+		up, _ := st["agent_update"].(map[string]any)
+		switch {
+		case st["agent_sha256"] == sha && up["on_trial"] == false:
+			fmt.Printf("updated: agent %v -> %v\n", before["agent"], st["agent"])
+			return
+		case st["agent_sha256"] != sha && st["agent_started"] != before["agent_started"]:
+			die("not updated, the tablet runs agent %v: %v", st["agent"], up["last"])
+		}
+	}
+	die("the tablet has not come back yet (asleep or offline?). It keeps the new agent only if that reached this PC, else the old one: see rmctl status")
 }
 
 func show(v any) {
@@ -118,7 +197,7 @@ func bundle(dir string) []byte {
 
 func main() {
 	if len(os.Args) < 2 {
-		die("usage: rmctl keygen|status|ping|deploy <dir> [name]|restart|logs [n]|rotate|revoke")
+		die("usage: rmctl keygen|status|ping|deploy <dir> [name]|restart|logs [n]|update-agent [--force] <file>|rotate|revoke")
 	}
 	switch os.Args[1] {
 	case "keygen":
@@ -136,7 +215,7 @@ func main() {
 		}
 		fmt.Println("created key", k.ID())
 	case "status":
-		show(do("GET", "/status", nil))
+		show(status())
 	case "ping":
 		t := time.Now()
 		d := call(wire.Msg{Type: "ping"}, 30)
@@ -164,6 +243,16 @@ func main() {
 		}
 		data, _ := json.Marshal(map[string]int{"lines": n})
 		fmt.Println(call(wire.Msg{Type: "logs", Data: data}, 30)["log"])
+	case "update-agent":
+		args := os.Args[2:]
+		force := len(args) > 0 && args[0] == "--force"
+		if force {
+			args = args[1:]
+		}
+		if len(args) != 1 {
+			die("usage: rmctl update-agent [--force] <file>   (make update-agent builds and sends it)")
+		}
+		updateAgent(args[0], force)
 	case "rotate":
 		show(do("POST", "/rotate", nil))
 	case "revoke":

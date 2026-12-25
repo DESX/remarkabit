@@ -5,10 +5,12 @@
 set -euo pipefail
 host=${RM_HOST:-rm2}
 root=$(cd "$(dirname "$0")/.." && pwd)
-# The boot breaker first (on /home, which survives updates), then the units that use it.
+# The boot breaker and the agent's launcher first (on /home, which survives updates), then the units that use them.
 ssh "$host" 'mkdir -p /home/root/remarkabit'
 scp -q "$root/device/remarkabit-boot.sh" "$host:/home/root/remarkabit/boot.sh.new"
 ssh "$host" 'chmod 755 /home/root/remarkabit/boot.sh.new && mv /home/root/remarkabit/boot.sh.new /home/root/remarkabit/boot.sh && sync'
+scp -q "$root/device/agent-run.sh" "$host:/home/root/remarkabit/agent-run.sh.usb"
+ssh "$host" 'chmod 755 /home/root/remarkabit/agent-run.sh.usb && mv /home/root/remarkabit/agent-run.sh.usb /home/root/remarkabit/agent-run.sh && sync'
 scp -q "$root"/device/systemd/* "$host:/etc/systemd/system/"
 ssh "$host" 'export PATH=/home/root/.vellum/bin:$PATH
   vellum reenable || true

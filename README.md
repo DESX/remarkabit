@@ -74,6 +74,7 @@ make ink-test               # on-device pen/ink test with injected strokes; leav
 make shot                   # the tablet's screen to build/screen.png
 make restart | make logs    # restart the reMarkable UI with xovi, or follow its log
 RM_VIA=link make deploy     # force the Cloudflare link
+make update-agent           # new link agent on the tablet, over the link (see "Updating the link agent")
 make rotate-key             # new shared key, pushed over the link
 ```
 
@@ -94,11 +95,13 @@ points plus mouse moves that look like the pen's; use `lib/ink` (PenInput, InkLa
 in `lib/ink/README.md`), which tells them apart. AppLoad 0.6 swaps `DisplayMethodArea.Content` and `.UI`.
 
 Before deploying, `make preview APP=<app>` renders the app headless and fails on QML warnings;
-`cd link && go test ./... && bash test-local.sh` tests the bridge and agent; `tools/py tools/rmdrive.py
+`cd link && go test ./... && bash test-local.sh && bash test-update.sh` tests the bridge, the agent and its
+self-update (on build01 the last one also fills a real disk, in a container); `tools/py tools/rmdrive.py
 palm-test` checks pen and palm on the tablet (pen chat open); `python3 tools/soak.py 30` runs pen chat
 and Diagram for 30 minutes against a local bridge (memory, polling cost; writes `build/soak.json`).
 The bridge and tablet agent are rebuilt and restarted with `make link-install` (also re-provisions
-the tablet over USB; xochitl is not restarted).
+the tablet over USB; xochitl is not restarted). The agent alone: `make update-agent`, from anywhere.
+`rmctl status` shows the running agent's version and the build id of every app on the tablet.
 
 ## Layout
 - `apps/<name>/`: `manifest.json`, `icon.png`, `ui/*.qml`, optional `backend/` (Go module).
@@ -163,7 +166,8 @@ bridge applies when the turn is done, so the agent touches no files and asks no 
   failed (its count is `/home/root/.local/state/remarkabit/boot-failures`; reset once xochitl has run
   3 minutes with xovi). Tested off the device with `device/test-boot.sh`.
 - `remarkabit-link.service`: the link agent (`/home/root/remarkabit/rmlink-agent`, key and URL in
-  `/home/root/.config/remarkabit/`). It reads the pen and touchscreen (`/dev/input/event1`, `event2`;
+  `/home/root/.config/remarkabit/`), started by `/home/root/remarkabit/agent-run.sh`
+  (`device/agent-run.sh`), which also tries new agents. It reads the pen and touchscreen (`/dev/input/event1`, `event2`;
   read only) to know when the tablet is in use, and installs app bundles atomically (old or new app,
   even across a power cut).
 - This PC's SSH key in `/home/root/.ssh/authorized_keys`.
@@ -179,13 +183,34 @@ path to `rmlink-bridge` on 127.0.0.1:8895. Both ends dial out, so no router port
   sides' nonces, and per-direction sequence numbers. Cloudflare terminates TLS, but cannot read, forge,
   reorder or replay messages. A valid header alone cannot take over the connection: the client must
   send a sealed hello first.
-- Commands are a fixed set: ping, status, deploy (safe tar extraction), restart, logs, set_key. There is no remote shell.
+- Commands are a fixed set: ping, status, deploy (safe tar extraction), restart, logs, set_key, update_agent.
+  There is no remote shell.
   The tablet can call the bridge only with `app.chat.*` (pen chat) and `app.diagram.*` (Diagram).
 - Rotation: `make rotate-key` makes a new key, sends it over the encrypted link, waits for the tablet to
   reconnect with it, then deletes the old key. No USB needed. `scripts/link-provision.sh` (USB) re-pushes the key and agent.
 - Lost tablet: `rmctl revoke` stops accepting every key at once and closes the connection, online or
   not (the keys move to `keys/revoked/`). Pair again over USB: `rmctl keygen`, `scripts/link-provision.sh`.
 - Services on the PC: `systemctl --user status remarkabit-bridge remarkabit-cloudflared`.
+
+### Updating the link agent
+`make update-agent` builds the agent, sends it over the link and waits for the outcome (about half a minute if
+all is well). The pen stream pauses for some seconds, so it is refused while the pen or screen is in use
+(`RM_FORCE=1` skips that check).
+- **Checked before anything changes**: size, SHA-256, a program for the tablet's processor, and a self-test
+  run that reads the config and must report a version and that it can be updated in turn.
+- **On trial**: the launcher `agent-run.sh` then runs it beside the installed one, which stays in place. It is kept only
+  once the PC has answered it over the link, its local app API is up and it has run 20 s; then it
+  replaces the old agent with one rename, and the old one stays as `rmlink-agent.old`.
+- **Back to the old one by itself**: if the new agent stops, hangs or has not reached the PC within 5 minutes
+  (counted while the tablet is awake), or if the power goes or the service restarts during the trial. The
+  reason is in `rmctl status` (`agent_update`, `last`). It does not matter whether `rmctl` is still running.
+- What it cannot catch: an agent that passes the trial and breaks later. Send the previous version again, or
+  over USB: `ssh rm2 'cd remarkabit && cp rmlink-agent.old a && mv a rmlink-agent && systemctl restart remarkabit-link'`.
+- The launcher and the systemd unit are never changed over the link, only over USB (`scripts/link-provision.sh`).
+
+**Once, over USB**: agents from before this feature cannot update themselves. Connect the tablet by USB, wake it, and in
+the merged checkout run `make link-install`. It should end with `active`. Then `~/.local/opt/remarkabit/rmctl status` must show
+`"ready": true` under `agent_update`. From then on `make update-agent` works from anywhere.
 
 ## After a reMarkable OS update
 The update replaces the root filesystem, which removes the systemd units; `/home` is kept.
