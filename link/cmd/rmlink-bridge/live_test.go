@@ -22,7 +22,10 @@ func TestLiveAskAppliedWithoutPolling(t *testing.T) {
 	}
 	win := strings.TrimSpace(string(out))
 	defer exec.Command("tmux", "kill-window", "-t", win).Run()
-	capture := func() string { b, _ := exec.Command("tmux", "capture-pane", "-p", "-t", win).Output(); return string(b) }
+	capture := func() string {
+		b, _ := exec.Command("tmux", "capture-pane", "-p", "-t", win).Output()
+		return string(b)
+	}
 	ready := false
 	for i := 0; i < 60 && !ready; i++ {
 		time.Sleep(time.Second)

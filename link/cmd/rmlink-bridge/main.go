@@ -362,6 +362,7 @@ func main() {
 	if err := b.loadKeys(); err != nil {
 		log.Print(err) // keep running: the control socket still works, and no tablet gets in
 	}
+	go pruneDaily()
 
 	os.Remove(*sock)
 	old := syscallUmask(0o177)
