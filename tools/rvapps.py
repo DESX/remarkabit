@@ -337,7 +337,7 @@ def test_diagram(data, api):
 
     # Reopen: the queue is sent.
     b = App("diagram", data, api)
-    b.until(lambda: on_pc() == 6, 8000)
+    b.until(lambda: on_pc() == 6 and not b.stored("outbox"), 8000)
     check("diagram: reopened, the queued stroke is saved", on_pc() == 6 and not b.stored("outbox"), f"on PC {on_pc()}")
 
     # An edit the PC refuses for good is dropped after 3 tries, and the edits
@@ -694,7 +694,7 @@ def test_pen(data, api):
           f"items +{items() - n0}, {len(drawn)} events")
 
     # 17. The stream comes back as the pen lifts: the lagging mouse finishes the stroke, which ends.
-    for how in ("released", "a palm holds the mouse"):
+    for how in ("released", "released, and the pen gone", "a palm holds the mouse"):
         drop()
         b.pump(150)
         d0 = len(S["doc"]["items"])
@@ -702,16 +702,17 @@ def test_pen(data, api):
         for x, y in line[1:60]:
             M(QEvent.MouseMove, x, y)
         hello()
-        PS(60, *line[79], 2)
+        if "gone" not in how:           # out of range already: the digitizer says nothing
+            PS(60, *line[79], 2)
         for x, y in line[60:80]:
             M(QEvent.MouseMove, x, y)
-        if how == "released":
+        if "released" in how:
             M(QEvent.MouseButtonRelease, *line[79])
         b.pump(400)
         down = b.ev("boardPen.penIsDown")
         b.pump(1700)
         near = b.ev("boardPen.penNear")
-        if how != "released":
+        if "released" not in how:
             M(QEvent.MouseButtonRelease, *line[79])
         st = strokes_since(d0)
         n = sum(1 for d in drawn if d != "up")
