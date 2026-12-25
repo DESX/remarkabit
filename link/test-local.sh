@@ -51,6 +51,19 @@ import json,sys; a,u=json.loads(sys.argv[1]),json.loads(sys.argv[2])
 assert u["ok"], u
 assert u["data"]["rev"]==a["data"]["rev"] and [i["id"] for i in u["data"]["doc"]["items"]]==["u1"], (a,u)' "$r1" "$r3" \
   && pass "app API: diagram.undo after an edit restores the previous rev" || fail "diagram.undo: $r1 $r3"
+# The review sheet: a review in the bridge's folder, a decision by pen, a line per finding.
+data=$HOME/.local/share/remarkabit; mkdir -p "$data/reviews"
+printf '# Garden robot\n\n1. It waters the cat.\n2. The timer drifts.\n' > "$data/reviews/garden.md"
+id=$(curl -s -X POST -d '{}' $api/review.list | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["reviews"]; assert len(r)==1 and r[0]["findings"]==2; print(r[0]["id"])')
+curl -s -X POST -d "{\"id\":\"$id\"}" $api/review.get | python3 -c 'import json,sys; f=json.load(sys.stdin)["data"]["findings"]; assert [x["text"] for x in f]==["It waters the cat.","The timer drifts."], f' \
+  && pass "app API: review.list and review.get" || fail "review.get"
+r=$(curl -s -X POST -d '{"strokes":[[100,100,115,120,130,140,150,112,170,85,190,58,210,30]]}' $api/review.read)
+echo "$r" | grep -q '"mark":"tick"' && pass "app API: review.read knows a tick by its shape" || fail "review.read: $r"
+r=$(curl -s -X POST -d "{\"id\":\"$id\",\"rid\":\"t1\",\"decisions\":[{\"index\":1,\"decision\":\"do\",\"mark\":\"tick\",\"by\":\"shape\"}]}" $api/review.send)
+python3 -c '
+import json,sys; ls=[json.loads(l) for l in open(sys.argv[1])]
+assert [(l["index"],l["decision"]) for l in ls]==[(1,"do"),(2,"none")] and ls[0]["title"]=="It waters the cat.", ls' "$data/decisions/garden.jsonl" \
+  && pass "app API: review.send writes one line per finding" || fail "review.send: $r"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' $api/deploy)
 [[ $code == 404 ]] && pass "app API: only allowlisted calls allowed" || fail "app API allowed deploy ($code)"
 
